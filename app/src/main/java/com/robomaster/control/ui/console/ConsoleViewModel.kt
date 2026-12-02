@@ -190,6 +190,20 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     /** 第二路会话看门狗：4s 未就绪就关掉（真机并发受限时避免白占相机资源） */
     private var visionWatchdog: Job? = null
 
+    /**
+     * 每次 startStream 递增的代次。相机回调 / delay(900) 的视觉会话都带上它，
+     * 过期后直接丢弃——修复"重连时用已关闭的旧 device 建会话"导致的闪退。
+     */
+    private var streamGen = 0
+    private fun nextGen(): Int = ++streamGen
+
+    /**
+     * 本机不支持图传+视觉双路并发时置 true：永久关闭视觉第二路，
+     * 保证图传 session 不再被抢占（画面定格的根本原因）。
+     */
+    @Volatile
+    private var visionUnavailable = false
+
 
     // 下行码率：按 60B 槽数估算（rxPackets 每秒增量 × 槽长）
     private var lastRxPackets = 0L
@@ -737,6 +751,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
+        // 本轮代次：相机回调 / delay 协程带上它，重连时过期的直接丢弃，
+        // 避免用已关闭的旧 device 建会话导致闪退。
+        val gen = nextGen()
+        visionUnavailable = false   // 新一轮允许再试一次视觉第二路
+
         val cfg = CameraStreamer.Config(
             cameraId = "0",
             width = w,
@@ -751,13 +770,34 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             controlPort = vPort,   // 与视频同号：图传控制不再单独维护一个端口
             adaptiveKeyframe = state.adaptiveKf,
             repeatCsd = settings.repeatCsd,
+            onSessionLost = {
+                // 图传 session 被视觉第二路抢占关闭 → 关掉视觉，保住图传主线。
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    if (gen != streamGen) return@launch
+                    visionUnavailable = true
+                    visionCamera?.stop()
+                    visionCamera = null
+                    visionWatchdog?.cancel()
+                    visionWatchdog = null
+                    state = state.copy(visionRunning = false)
+                    log("[图传] 本机不支持双路并发：已关闭本地预览/视觉第二路，图传保持独占相机")
+                }
+            },
             onCameraReady = { device ->
+                if (gen != streamGen) return@Config
                 currentDevice = device
                 viewModelScope.launch(Dispatchers.Main.immediate) {
                     // 等图传 session 稳定（repeating request 已提交）再建第二路：
                     // 同时建会让 HAL 把先建的 session 关掉，导致图传起不来。
                     delay(900)
-                    if (state.streaming) startVisionSession(device, w, h)
+                    // 三重校验：代次未过期、仍在推流、device 还是当前这个。
+                    // 重连时旧协程的 delay 到期会走到这里，必须丢掉，否则闪退。
+                    if (gen != streamGen || !state.streaming || currentDevice !== device) return@launch
+                    if (visionUnavailable) {
+                        log("[视觉] 双路并发不可用，跳过第二路（图传优先）")
+                        return@launch
+                    }
+                    startVisionSession(device, w, h)
                 }
             },
         )
@@ -778,6 +818,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun stopStream() {
+        streamGen++   // 作废所有在途相机回调 / 延迟协程，防止重连竞态闪退
         visionWatchdog?.cancel()
         visionWatchdog = null
         visionCamera?.stop()
@@ -949,12 +990,16 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun restartVisionSession() {
+        if (visionUnavailable) return   // 双路并发不可用，别再抢占图传
         visionCamera?.stop()
         visionCamera = null
         val device = currentDevice ?: return
+        val gen = streamGen
         viewModelScope.launch(Dispatchers.Main.immediate) {
             delay(400)
-            if (state.streaming) startVisionSession(device, state.frameW, state.frameH)
+            if (gen == streamGen && state.streaming && currentDevice === device) {
+                startVisionSession(device, state.frameW, state.frameH)
+            }
         }
     }
 
@@ -1004,9 +1049,12 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         stopStream()
         if (laserRunning) restartLaserBridge() else startSerialBridge()
         attachNetStats()
-        viewModelScope.launch {
+        // 捕获 stopStream() 之后的代次：若期间用户又操作（再次重连/停止），
+        // 这个延迟任务就作废，避免重复 startStream 造成两个相机实例竞争。
+        val gen = streamGen
+        viewModelScope.launch(Dispatchers.Main.immediate) {
             delay(400)
-            startStream()
+            if (gen == streamGen && !state.streaming) startStream()
         }
     }
 

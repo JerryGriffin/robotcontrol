@@ -29,6 +29,10 @@ DEFAULTS: dict = {
     "ffmpeg_path": "ffmpeg",      # 可用 ~/.spaa/config.json 覆盖
     "ffprobe_path": "",           # 空 = 用 ffmpeg 同目录的 ffprobe（探测码流参数）
 
+    # 演示事件：MockSource 每 4~9 秒随机弹"命中高地靶/基地靶/罚时"等假 toast。
+    # 默认关闭——实战中这些是纯噪声，会误导操作手；只在验证界面时手动开。
+    "mock_events": False,
+
     # ── 非图传流（雷达 / 主控 / 视觉 / 设置 / 保活）──
     "net_enable": True,
     "net_udp": 48000,             # 手机 → 本机

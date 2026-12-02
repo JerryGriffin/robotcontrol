@@ -34,7 +34,7 @@ if not "%BOOT%"=="1" (
 )
 
 rem Always reinstall the newest APK so version bumps (0.8.1 -> 0.8.2) take effect.
-set "APK=%~dp0..\dist\langya-vision-0.8.2-release.apk"
+set "APK=%~dp0..\dist\langya-vision-0.8.3-release.apk"
 if not exist "%APK%" (
   set "APK="
   for %%f in ("%~dp0..\dist\*.apk") do set "APK=%%f"

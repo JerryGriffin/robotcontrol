@@ -3,6 +3,36 @@
 本文档记录 RobotControl（狼牙视觉）的版本变更。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.8.3] — 2026-12-02（图传稳定性：画面定格自恢复 + 重连闪退 + 关掉随机提示）
+
+> 面向真机联调：三个"看着像玄学"的问题一次堵掉。
+
+### 修复
+
+- **图传画面启动几秒后定格**（`video/CameraStreamer.kt`、`ui/console/ConsoleViewModel.kt`）：
+  根因是**视觉第二路 session 抢占了图传 session**。两路共用同一 `CameraDevice`，
+  不支持并发会话的设备在建第二路时会把先建的图传 session 关掉——编码没有输入帧，
+  画面永远停在最后一帧，但 App 主线程、日志、网络都还活着，极具迷惑性。
+  - `CameraStreamer` 新增 `onSessionLost` 回调与 `onClosed` 处理：检测到非主动关闭
+    就自动重建会话（最多 2 次），并通知上层关掉视觉第二路。
+  - `ConsoleViewModel` 加 `visionUnavailable` 标志：一旦发生抢占，永久关闭本地预览/
+    视觉第二路，图传独占相机；`restartVisionSession`（预览旋转切换）也遵守该标志。
+- **点「重新连接」App 闪退**（`ConsoleViewModel.kt`、`CameraStreamer.kt`）：
+  根因是重连时过期的相机回调用已关闭的旧 `CameraDevice` 建 session。
+  - `CameraStreamer.stop()` 取消在途的 `openCamera`/建会话协程（`openJob`），
+    `start()` 重新计时。
+  - `ConsoleViewModel` 加 `streamGen` 代次令牌：相机就绪回调、`onSessionLost`、
+    预览旋转重启、reconnect 延迟任务都校验代次，过期的直接丢弃。
+- **上位机随机弹「命中高地靶」等假提示**（`host/spaa/window.py`、`config.py`）：
+  `MockSource` 原本无条件启用，每 4~9 秒随机生成命中/罚时 toast，实战中是纯噪声。
+  新增 `config.json` 的 `mock_events` 开关，**默认关闭**；需要验证界面时设为 `true`。
+- **扫码死循环 + 二维码 IP 错误**（承 0.8.2）：图传没跑也能扫码（临时会话扫完即释放）；
+  二维码 IP 从赛事静态 `192.168.1.13` 改为电脑真实可达地址，弹窗可切换网卡 IP。
+
+### 变更
+
+- 版本 0.8.1 → 0.8.3（0.8.2 未单独发 CHANGELOG）。
+
 ## [0.8.1] — 2026-11-19（端口按规格固定 + 恢复 DHCP + 从视觉码流扫码）
 
 > 面向多机联调：把"手机偷偷开端口"和"扫码要枪相机"两个坑一并堵掉。

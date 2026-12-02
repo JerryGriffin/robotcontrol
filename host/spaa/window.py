@@ -168,9 +168,10 @@ class MainWindow(QMainWindow):
         self._fullscreen = False
         self._shot_n = 0
 
-        # 赛事状态（接服务器前用 MockSource 产生演示事件）
+        # 赛事状态：默认只接真实数据流，不弹随机演示事件（"命中高地靶"之类）。
+        # 需要验证界面时把 ~/.spaa/config.json 的 mock_events 设为 true。
         self.game = GameState()
-        self.mock = MockSource(self.game)
+        self.mock = MockSource(self.game) if self.cfg.get("mock_events", False) else None
         self.toasts: list[tuple[str, str, str, float]] = []
         self._hold: dict[str, float] = {}      # 长按动作 -> 按下时刻
         self._aim_mode = "aim_manual"
@@ -209,9 +210,10 @@ class MainWindow(QMainWindow):
         master = aux.get("master")
 
         now = time.time()
-        # 赛事事件 → toast（差分事件由 game_state 产生）
-        for ev in self.mock.poll():
-            self.toasts.append((ev.text, ev.detail, ev.tone, now))
+        # 赛事事件 → toast（仅开启 mock_events 时才产生随机演示事件）
+        if self.mock is not None:
+            for ev in self.mock.poll():
+                self.toasts.append((ev.text, ev.detail, ev.tone, now))
         self.toasts = [t for t in self.toasts if now - t[3] < 3.8][-8:]
 
         # 长按：进度交给 HUD 画，走满就执行

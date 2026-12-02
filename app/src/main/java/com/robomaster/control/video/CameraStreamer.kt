@@ -23,6 +23,8 @@ import android.view.Surface
 import com.robomaster.control.bridge.TcpChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -61,6 +63,13 @@ class CameraStreamer(
          * 与预览 Surface，视觉分析降帧/降分辨率都不影响推流质量。
          */
         val onCameraReady: ((CameraDevice) -> Unit)? = null,
+        /**
+         * 图传 session 被系统意外关闭（非 stop() 主动关）时回调。
+         * 典型原因：同一 CameraDevice 上又建了视觉第二路 session，设备不支持
+         * 并发会话 → HAL 把图传这条关掉 → 编码无输入 → 画面定格。
+         * 上层据此永久关掉视觉第二路，避免反复抢占。
+         */
+        val onSessionLost: (() -> Unit)? = null,
         /**
          * 空闲时补关键帧（adaptive GOP）：pacing 发现这一帧提前发完、带宽有富余时，
          * 预请求下一个采集帧编成 IDR，把空闲带宽换成更密的参考帧。
@@ -107,6 +116,11 @@ class CameraStreamer(
     private var pendingCsd: ByteArray? = null
     private var controlChannel: TcpChannel? = null
     private var thread: HandlerThread? = null
+
+    /** 打开相机 + 建会话的异步任务；stop() 时取消，防止过期的 openCamera 回调污染新一轮 */
+    private var openJob: Job? = null
+    /** 图传 session 被意外关闭后的重建次数（上限 2 次，避免与视觉会话互相抢占死循环） */
+    private var rebuildCount = 0
 
     /** 60fps 超表实验档是否已回退过一次（防止回退后再次失败形成死循环） */
     private var fpsFallbackTried = false
@@ -201,12 +215,13 @@ class CameraStreamer(
     fun start(cfg: Config) {
         if (running) stop()
         running = true
+        rebuildCount = 0
         frameCount = 0; byteCount = 0; statWindowStart = System.currentTimeMillis()
 
         thread = HandlerThread("cam-enc").also { it.start() }
         handler = Handler(thread!!.looper)
 
-        scope.launch { openAndStream(cfg) }
+        openJob = scope.launch { openAndStream(cfg) }
     }
 
     private fun createEncoder(name: String, format: MediaFormat): MediaCodec =
@@ -503,6 +518,28 @@ class CameraStreamer(
                 }
                 onLog("[图传] 会话配置失败")
             }
+            override fun onClosed(s: android.hardware.camera2.CameraCaptureSession) {
+                // ⚠️ 图传画面"启动几秒后定格"的根因修复：
+                // 同一 CameraDevice 上建视觉第二路 session 时，不支持并发的设备会把
+                // 先建的图传 session 关掉——编码没有输入帧，画面就永远停在最后一帧，
+                // 但 App 主线程、日志、网络都还活着（极具迷惑性）。
+                // 这里检测到"非主动停止"的关闭：通知上层关掉视觉第二路，并重建图传会话。
+                if (!running) return  // stop() 主动关闭，忽略
+                onLog("[图传] 会话被系统关闭（疑似视觉第二路抢占），正在恢复")
+                cfg.onSessionLost?.invoke()
+                if (rebuildCount >= 2) {
+                    onLog("[图传] 会话反复被抢占，已停止重建；请关闭视觉第二路或换支持并发的设备")
+                    return
+                }
+                rebuildCount++
+                handler?.postDelayed({
+                    val cd = camera
+                    val c = currentCfg
+                    if (!running || cd == null || c == null) return@postDelayed
+                    runCatching { buildSession(cd, c) }
+                        .onFailure { onLog("[图传] 重建会话失败：${it.message}") }
+                }, 400)
+            }
         }
 
         // 旧式 createCaptureSession：全 API 兼容（28+ 已 deprecated 但仍可用，最稳）
@@ -752,6 +789,10 @@ class CameraStreamer(
 
     fun stop() {
         running = false
+        // 取消尚未完成的 openCamera/建会话任务：否则重连时旧任务会用已关闭的
+        // device 建 session，抛 IllegalStateException 闪退。
+        openJob?.cancel()
+        openJob = null
         runCatching { session?.stopRepeating() }
         runCatching { session?.close() }; session = null
         runCatching { camera?.close() }; camera = null
