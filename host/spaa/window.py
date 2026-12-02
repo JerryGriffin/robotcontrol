@@ -348,12 +348,36 @@ class MainWindow(QMainWindow):
     # ─────────── 配网 / 配对 ───────────
 
     def _pairing_ip(self) -> str:
-        """二维码里写哪个 IP：优先用已选网卡的实际地址，其次模式目标地址，最后出口地址。"""
+        """二维码里写哪个 IP：必须写电脑"此刻真实可达"的地址，否则手机推流发到空气。
+
+        历史 bug：默认 ip_mode=RR1 会把赛事静态 IP 192.168.1.13 写进二维码，
+        但调试时电脑根本没配这个地址 → 手机照着填 → 图传包全丢 → 电脑黑屏，
+        而手机本地预览（视觉第二路 YUV，不走网络）照样有画面，极具迷惑性。
+
+        现在按"真实可达"优先：
+        1. 显式选了网卡 → 用那块网卡的实际 IP；
+        2. 赛事静态 IP 确实配在本机某块网卡上（比赛现场）→ 用它，稳定；
+        3. 否则（调试场景）→ 用默认路由出口 IP，这才是手机能连到的地址。
+        """
         name = str(self.cfg.get("adapter", "") or "")
-        ip = ipcfg.adapter_ip(name) if name else ""
-        if not ip:
-            ip = ipcfg.MODES.get(str(self.cfg.get("ip_mode", "RR1")), {}).get("ip") or ""
-        return ip or ipcfg.local_ip_hint()
+        if name:
+            ip = ipcfg.adapter_ip(name)
+            if ip:
+                return ip
+
+        mode_ip = (ipcfg.MODES.get(str(self.cfg.get("ip_mode", "RR1"))) or {}).get("ip")
+        if mode_ip:
+            try:
+                local_ips = {a["ipv4"] for a in ipcfg.list_adapters() if a.get("ipv4")}
+            except Exception:
+                local_ips = set()
+            if mode_ip in local_ips:
+                return mode_ip  # 比赛现场真的配了这个静态 IP
+
+        hint = ipcfg.local_ip_hint()
+        if hint and hint != "127.0.0.1":
+            return hint
+        return mode_ip or hint
 
     def _show_pairing(self) -> None:
         p = pairing.payload(self.cfg, self._pairing_ip())

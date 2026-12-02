@@ -841,7 +841,7 @@ private fun PreviewPanel(vm: ConsoleViewModel, modifier: Modifier = Modifier) {
     }
 }
 
-/** 扫码连接：优先复用视觉码流扫码，粘帖通道保留为后备 */
+/** 扫码连接：图传没跑就临时开相机扫，跑着就复用视觉码流，粘帖通道保留为后备 */
 @Composable
 private fun PairingDialog(vm: ConsoleViewModel, onDismiss: () -> Unit) {
     val state = vm.state
@@ -863,8 +863,8 @@ private fun PairingDialog(vm: ConsoleViewModel, onDismiss: () -> Unit) {
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    "扫码不另开摄像头：相机被图传占着，这里直接读视觉码流（第二路 YUV）解二维码，" +
-                        "图传和视觉都不受影响。",
+                    "图传没启动时会临时打开相机扫码，扫到后立刻释放，相机随即可以让给图传——" +
+                        "所以第一次可以先扫码拿到 IP 再开图传；图传已在跑时则复用视觉码流，不抢摄像头。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -877,7 +877,7 @@ private fun PairingDialog(vm: ConsoleViewModel, onDismiss: () -> Unit) {
                     )
                 } else {
                     ConsoleButton(
-                        label = if (state.visionRunning) "用相机扫码" else "用相机扫码（需先启动图传）",
+                        label = if (state.streaming) "用相机扫码（复用视觉码流）" else "用相机扫码",
                         onClick = { vm.startScan() },
                         kind = ConsoleButtonKind.Tonal,
                         modifier = Modifier.fillMaxWidth(),

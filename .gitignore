@@ -22,3 +22,6 @@ __pycache__/
 
 # 本地 release 签名证书（绝不入库）
 keystore/
+
+# 上位机本地 ffmpeg（大二进制，不入库）
+host/bin/

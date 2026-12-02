@@ -33,6 +33,7 @@ import com.robomaster.control.ui.Settings
 import com.robomaster.control.ui.VisionSettings
 import com.robomaster.control.video.CameraStreamer
 import com.robomaster.control.video.EncoderMode
+import com.robomaster.control.vision.QrScanSession
 import com.robomaster.control.vision.VisionCamera
 import com.robomaster.control.vision.VisionPipeline
 import com.robomaster.control.vision.VisionUdpLink
@@ -157,6 +158,12 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     /** 扫码结果回主线程的开关：识别成功后不再重复解，等主线程落盘 */
     @Volatile
     private var scanHit = false
+
+    /**
+     * 图传没跑时的独立扫码会话：临时开一次相机，只解二维码，扫到/取消立刻关闭，
+     * 把相机还给图传。这样"扫码填 IP → 开图传"不再是死循环。
+     */
+    private var qrScanSession: QrScanSession? = null
 
     /** 一次性提示（Snackbar / Toast 都由界面决定怎么显示） */
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 16)
@@ -519,35 +526,83 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * 开始扫码。
      *
-     * 相机只有一路：图传/视觉会话一旦起来，任何"另开扫码页"都抢不到 camera。
-     * 所以这里不新开会话，而是让**视觉会话**的每一帧顺带解一次二维码
-     * （[com.robomaster.control.net.QrFromVision] 直接读 Y 平面）。
+     * 两条路并存，彻底解开"扫码要先开图传、开图传要先填 IP"的死循环：
+     * - 图传/视觉码流已在跑 → 借视觉会话的 Y 平面顺带解，不另开相机；
+     * - 图传没跑 → [QrScanSession] 临时开一次相机，只解二维码，扫到/取消立刻关闭，
+     *   相机立刻还给图传。于是首次配置可以先扫码拿到 IP，再点启动图传。
+     *
+     * 两条路都要相机权限，所以先统一检查/申请。
      */
     fun startScan() {
-        if (!state.visionRunning) {
-            state = state.copy(
-                scanning = false,
-                scanApplied = false,
-                scanMsg = "视觉码流没在跑：先点「启动图传」，扫码会复用这一路相机，不会另抢摄像头",
-            )
-            log("[扫码] 视觉码流未启动，无法扫码")
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            messages.tryEmit("需要相机权限才能扫码")
+            onRequestCameraPermission?.invoke()
             return
         }
-        scanning = true
+
+        // ── 图传在跑：复用视觉码流 ──
+        if (state.streaming) {
+            if (!state.visionRunning) {
+                state = state.copy(
+                    scanning = false,
+                    scanApplied = false,
+                    scanMsg = "图传占着相机、视觉第二路没起来：请先停止图传，再扫码",
+                )
+                log("[扫码] 图传在跑但视觉码流不可用，无法复用")
+                return
+            }
+            scanning = true
+            scanHit = false
+            scanTick = 0
+            state = state.copy(scanning = true, scanApplied = false, scanMsg = "把上位机二维码对准镜头…")
+            log("[扫码] 从视觉码流识别二维码（每 $SCAN_EVERY 帧试一次，不占额外相机）")
+            return
+        }
+
+        // ── 图传没跑：临时开相机扫码（不需要 IP）──
         scanHit = false
-        scanTick = 0
-        state = state.copy(scanning = true, scanApplied = false, scanMsg = "把上位机二维码对准镜头…")
-        log("[扫码] 开始从视觉码流识别二维码（每 $SCAN_EVERY 帧试一次）")
+        state = state.copy(
+            scanning = true,
+            scanApplied = false,
+            scanMsg = "把上位机二维码对准镜头…（临时打开相机，扫完自动释放）",
+        )
+        val session = QrScanSession(
+            ctx,
+            onResult = { text -> mainHandler.post { onScanHit(text) } },
+            onError = { err ->
+                mainHandler.post {
+                    scanning = false
+                    qrScanSession = null
+                    state = state.copy(scanning = false, scanMsg = "扫码失败：$err")
+                    log("[扫码] $err")
+                }
+            },
+        )
+        qrScanSession = session
+        if (!session.start()) {
+            scanning = false
+            qrScanSession = null
+            state = state.copy(scanning = false, scanMsg = "打不开相机：检查权限，或是否被别的 App 占用")
+        } else {
+            log("[扫码] 已临时打开相机扫码（图传未启动，扫到后自动释放相机）")
+        }
     }
 
     fun stopScan() {
         scanning = false
         scanHit = false
+        qrScanSession?.stop()
+        qrScanSession = null
         state = state.copy(scanning = false, scanMsg = null)
     }
 
-    /** 视觉线程识别到二维码后回主线程处理 */
+    /** 扫码识别到二维码后回主线程处理（视觉码流或临时会话都走这里） */
     private fun onScanHit(text: String) {
+        // 临时扫码会话已不再需要相机，先关掉，把相机还给接下来的图传
+        qrScanSession?.stop()
+        qrScanSession = null
         val err = applyPairingCode(text)
         scanning = false
         scanHit = false
@@ -986,6 +1041,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        qrScanSession?.stop()
+        qrScanSession = null
         statsLink?.removeStatsListener(statsListener)
         statsLink = null
         visionLink?.stop()

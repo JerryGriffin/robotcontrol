@@ -1,14 +1,24 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 } // kotlin / compose 插件版本由根 buildscript classpath 提供
 
-// 本地 release 签名（密钥文件与口令放 gradle.properties，勿同步到公共仓库）
-val ksFile: String = (project.findProperty("langya.storeFile") as String?) ?: "keystore/langya-release.jks"
-val ksStorePass: String = (project.findProperty("langya.storePassword") as String?) ?: "langya2026"
-val ksKeyAlias: String = (project.findProperty("langya.keyAlias") as String?) ?: "langya"
-val ksKeyPass: String = (project.findProperty("langya.keyPassword") as String?) ?: "langya2026"
+// 本地 release 签名：口令只放本机 local.properties（已 gitignore），绝不入库。
+// 本仓库是公开的，gradle.properties 里不能写明文密码。
+val localProps = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+fun ksProp(key: String, fallback: String): String =
+    localProps.getProperty(key)?.takeIf { it.isNotBlank() }
+        ?: (project.findProperty(key) as String?)?.takeIf { it.isNotBlank() }
+        ?: fallback
+val ksFile: String = ksProp("langya.storeFile", "keystore/langya-release.jks")
+val ksStorePass: String = ksProp("langya.storePassword", "langya2026")
+val ksKeyAlias: String = ksProp("langya.keyAlias", "langya")
+val ksKeyPass: String = ksProp("langya.keyPassword", "langya2026")
 
 android {
     namespace = "com.robomaster.control"
@@ -19,8 +29,8 @@ android {
         applicationId = "com.robomaster.control"
         minSdk = 24
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.8.1"
+        versionCode = 11
+        versionName = "0.8.2"
     }
 
     signingConfigs {
