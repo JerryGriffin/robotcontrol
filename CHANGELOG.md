@@ -3,6 +3,49 @@
 本文档记录 RobotControl（狼牙视觉）的版本变更。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.8.4] — 2026-12-03（全面排查：20+ 处鲁棒性修复）
+
+> 手机端 + 上位机双端代码全面排查，修掉崩溃/竞态/资源泄漏/边界条件。
+
+### 手机端修复
+
+- **图传"定格"残留盲区**（CameraStreamer）：`setRepeatingRequest` 抛 IllegalStateException 时原来直接 return，
+  session 已配置但无 repeating request、`onClosed` 可能永远不来 → 编码永久无输入帧。现在统一走
+  `recoverLostSession()`（关视觉第二路 + 重建，最多 2 次）。
+- **过期相机回调**（CameraStreamer）：实例内 `gen` 代次，stop() 后迟到的 `onOpened` 立刻 close device；
+  `onDisconnected/onError` 也走恢复流程，代次不符的旧 device 回调不再污染新一轮。
+- **重建竞态**（CameraStreamer）：`recoverLostSession` 闭包只快照 device/cfg/gen 并三重校验，
+  避免 400ms 延迟内 stop→start 时在新 device 上重复建会话。
+- **pendingCsd NPE**（CameraStreamer）：编码回调线程与 stop() 主线程对 pendingCsd 的 check-then-act 竞态，
+  改用局部快照。
+- **视觉看门狗误杀**（ConsoleViewModel）：onReady 可能早于 watchdog 赋值执行，cancel 掉旧的 →
+  新 watchdog 4s 后误杀健康会话。改用会话实例令牌（camRef）+ 代次校验。
+- **双路抢占循环**（ConsoleViewModel）：startVisionSession / restartVisionSession 复查 `visionUnavailable`。
+- **扫码取消后仍改 IP**（ConsoleViewModel）：`onScanHit` 加 `if (!scanning) return`。
+- **粘贴码后临时扫码会话残留**（ConsoleScreen + ConsoleViewModel）：应用按钮先 stopScan；startStream 开头防御性关闭。
+- **码率 Int 溢出**（ConsoleViewModel）：用 Long 计算 + coerce，输入限 1..40000 kbps。
+- **二维码采样越界**（QrFromVision）：数组按 floor 分配、循环按 ceil 写，非整除分辨率越界被 catch 吞掉导致
+  扫码静默失败。改用 ceil 分配与写入。
+
+### 上位机修复
+
+- **录制竞态打死 rx 线程**（rx_video）：主线程 stop_record 与 rx 线程 _tap_record 无锁，
+  close 后 write 抛 ValueError 逃逸出接收循环。加 `_rec_lock` 保护并捕获 ValueError。
+- **HUD 数值类型崩溃**（hud）：手机 JSON 字段为字符串/null 时主线程 float() 抛异常中断 paintGL。
+  新增 `_safe_float()` 包裹所有来自手机的数值转换。
+- **收包线程崩溃**（link.py）：json.loads 顶层非 dict 时 `.get` 抛 AttributeError，整条非图传流失效。
+  加 isinstance 校验。
+- **配置损坏启动崩溃**（config.py）：config.json 非 dict / config_version 非法时回落默认值。
+- **F2 设置崩溃**（settings_dialog.py）：ip_mode 非法值不再让对话框打不开。
+- **FEC 越界打死 rx 线程**（rx_video + fec.py）：异常包 pkt_idx>=255 时 Cauchy GF_LOG 越界抛 IndexError。
+  接收端丢弃异常分片，gf_inv 对非法输入返回 0。
+- **组帧截尾**（rx_video）：end 越界/空帧不再静默送半帧给解码器，改为丢弃并请求 IDR。
+- **decoder 进程竞态**（decoder.py）：_on_exit 用退出进程快照，避免误读/误杀新 spawn 的 ffmpeg。
+
+### 变更
+
+- 版本 0.8.3 → 0.8.4（versionCode 13），桌面/联调脚本同步指向新 APK。
+
 ## [0.8.3] — 2026-12-02（图传稳定性：画面定格自恢复 + 重连闪退 + 关掉随机提示）
 
 > 面向真机联调：三个"看着像玄学"的问题一次堵掉。

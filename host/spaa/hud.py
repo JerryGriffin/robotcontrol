@@ -24,7 +24,17 @@ from PyQt5.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
 from .geometry import CameraModel
 
 
+def _safe_float(v, default: float = 0.0) -> float:
+    """视觉数据来自手机 JSON，字段可能是字符串/null/错误类型。
+    HUD 在 Qt 主线程绘制，一处 float('x') 抛异常就会中断整个 paintGL。"""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def _fmt_dist(mm: float) -> str:
+    mm = _safe_float(mm)
     return f"{mm / 1000.0:.1f}m" if mm >= 1000 else f"{mm:.0f}mm"
 
 
@@ -252,7 +262,10 @@ class SpaaHud:
             return None
         tr = vis.get("track") or {}
         d = tr.get("dist_mm")
-        return float(d) if d and d > 0 else None
+        if d is None:
+            return None
+        val = _safe_float(d, -1.0)
+        return val if val > 0 else None
 
     def _ring_path(self, radius: float, step_deg: float) -> QPainterPath:
         path = QPainterPath()
@@ -350,8 +363,8 @@ class SpaaHud:
         vis = self.state.get("vision")
         if not vis or self.state.get("vision_age", 9e9) > 1.5:
             return
-        fw = float(vis.get("frame_w") or self.cfg["decode_w"])
-        fh = float(vis.get("frame_h") or self.cfg["decode_h"])
+        fw = _safe_float(vis.get("frame_w"), _safe_float(self.cfg.get("decode_w"), 1280))
+        fh = _safe_float(vis.get("frame_h"), _safe_float(self.cfg.get("decode_h"), 720))
         if fw <= 0 or fh <= 0:
             return
 
@@ -367,7 +380,7 @@ class SpaaHud:
                 h = float(t["h"]) * scale
             except (KeyError, TypeError, ValueError):
                 continue
-            conf = float(t.get("conf", 0))
+            conf = _safe_float(t.get("conf", 0))
             kind = "高地" if t.get("type") == "highland" else "基地"
             col = self.c_crit if t.get("type") == "highland" else self.c_warn
 
@@ -401,11 +414,11 @@ class SpaaHud:
         cx = self.W - R - 34.0 * s
         cy = self.H - 48.0 * s - R
         rc = self.radar_cfg
-        sweep = max(90.0, min(360.0, float(rc.get("sweep_deg", 120))))
-        zoom = max(0.25, min(4.0, float(rc.get("zoom", 1.0))))
-        eff = max(500.0, float(rc["range_mm"]) / zoom)
+        sweep = max(90.0, min(360.0, _safe_float(rc.get("sweep_deg"), 120)))
+        zoom = max(0.25, min(4.0, _safe_float(rc.get("zoom"), 1.0)))
+        eff = max(500.0, _safe_float(rc.get("range_mm"), 8000) / zoom)
         half = sweep / 2.0
-        rmin = float(rc.get("min_mm", 120))
+        rmin = _safe_float(rc.get("min_mm"), 120)
         full = sweep >= 359.0
 
         def polar(r, ang_deg):
@@ -493,7 +506,7 @@ class SpaaHud:
             track = vis.get("track") or {}
             yaw, dist = track.get("yaw_deg"), track.get("dist_mm")
             if yaw is not None and dist:
-                q = polar(min(R, R * float(dist) / eff), float(yaw))
+                q = polar(min(R, R * _safe_float(dist) / eff), _safe_float(yaw))
                 p.setPen(QPen(self.c_crit, 1.5))
                 p.setBrush(Qt.NoBrush)
                 p.drawRect(QRectF(q.x() - 4 * s, q.y() - 4 * s, 8 * s, 8 * s))
@@ -542,7 +555,7 @@ class SpaaHud:
         p.drawEllipse(QPointF(cx, cy), R * 0.58, R * 0.58)
 
         yaw = (m.get("imu_yaw_0_1", 0) / 10.0) if live else 0.0
-        turret = float(((vis.get("track") or {}).get("yaw_deg") or 0.0)) if vis_live else 0.0
+        turret = _safe_float((vis.get("track") or {}).get("yaw_deg")) if vis_live else 0.0
 
         body = QColor(34, 46, 56, 245) if live else QColor(52, 58, 64, 210)
         edge = QColor(150, 205, 225, 225) if live else QColor(110, 120, 130, 150)

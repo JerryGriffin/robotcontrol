@@ -133,18 +133,26 @@ def load() -> dict:
     user: dict = {}
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            user = json.load(f)
-        for k, v in user.items():
-            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
-                cfg[k].update(v)
-            else:
-                cfg[k] = v
-    except (OSError, json.JSONDecodeError):
+            loaded = json.load(f)
+        # 配置被手改坏成数组/标量时，user.items() 会抛 AttributeError 让程序
+        # 启动即崩。非 dict 一律当空配置处理，用默认值兜底。
+        if isinstance(loaded, dict):
+            user = loaded
+            for k, v in user.items():
+                if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                    cfg[k].update(v)
+                else:
+                    cfg[k] = v
+    except (OSError, json.JSONDecodeError, ValueError):
         pass
 
     # 旧配置迁移：v1 的 46000/8768/31001 那套端口已经不存在了。
     # 只覆盖端口，别动用户的分辨率、标定、键位。
-    if int(user.get("config_version", 1) or 1) < CONFIG_VERSION:
+    try:
+        ver = int(user.get("config_version", 1) or 1)
+    except (ValueError, TypeError):
+        ver = 1
+    if ver < CONFIG_VERSION:
         for k in ("video_port", "ctrl_port", "net_udp", "net_tcp"):
             cfg[k] = DEFAULTS[k]
     cfg["config_version"] = CONFIG_VERSION

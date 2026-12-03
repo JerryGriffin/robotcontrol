@@ -45,6 +45,9 @@ class VideoReceiver:
         self._need_idr = threading.Event()
         self._thread: threading.Thread | None = None
         self._ctrl_thread: threading.Thread | None = None
+        # 录制文件句柄在 rx 线程写、Qt 主线程启停：用锁保护，避免
+        # "主线程 close 后 rx 线程还在 write" 抛 ValueError 打死接收线程。
+        self._rec_lock = threading.Lock()
 
         # ── 统计（每秒刷新，界面直接读）──
         self.stat = {
@@ -184,6 +187,11 @@ class VideoReceiver:
         nblocks = ((multi_fec_blocks >> 6) & 0x3) + 1
         if k <= 0 or k > 255:
             return
+        # pkt_idx 是 10bit(0..1023)，但 FEC 用 Cauchy 矩阵约束 k+m<=255，
+        # 异常/损坏包若带来 pkt_idx>=255，rs_erasures_decode 里 GF_LOG[a]
+        # 会越界抛 IndexError 打死 rx 线程 → 图传永久停死。
+        if pkt_idx >= 255:
+            return
 
         # 推流重启（frameIndex 回退）→ 全量重置，否则新流会被当成幽灵帧丢掉
         if self._max_frame_seen >= 0 and frame_index < self._max_frame_seen - 500:
@@ -242,7 +250,16 @@ class VideoReceiver:
         last_len = struct.unpack_from("<H", stream, 4)[0]
         total_k = sum(self._frames_buf[(frame_index, b)]["k"] for b in range(nblocks))
         end = (total_k - 1) * PAYLOAD_BLOCK + last_len
-        frame = stream[8:end] if end > 8 else b""
+        # 截尾长度被损坏时 end 可能超出实际 stream（Python 切片静默截断 → 送半帧
+        # 给解码器造成花屏），或 <=8（空帧）。两种都直接丢弃并请求 IDR。
+        if end <= 8 or end > len(stream):
+            self._acc_timeout += 1
+            self._need_idr.set()
+            for b in range(nblocks):
+                self._frames_buf.pop((frame_index, b), None)
+            self._emitted[frame_index] = True
+            return
+        frame = stream[8:end]
 
         if frame:
             self._acc_applat += struct.unpack_from("<H", stream, 1)[0]
@@ -290,15 +307,24 @@ class VideoReceiver:
     # ─────────── 录制 ───────────
 
     def start_record(self, path: str) -> str:
+        try:
+            fp = open(path, "wb")
+        except (OSError, ValueError) as e:
+            print(f"[record] 无法创建录制文件：{e}", file=sys.stderr)
+            return ""
         self.stop_record()
-        self._rec_fp = open(path, "wb")
+        with self._rec_lock:
+            self._rec_fp = fp
         self._rec_path = path
         self._rec_t0 = time.time()
         self.rec_bytes = 0
         return path
 
     def stop_record(self) -> str:
-        fp, self._rec_fp = self._rec_fp, None
+        # 取句柄与置空在同一把锁内，rx 线程的 write 也在锁内 → 不会出现
+        # 取到旧 fp 后被 close 的情形。
+        with self._rec_lock:
+            fp, self._rec_fp = self._rec_fp, None
         if fp:
             try:
                 fp.close()
@@ -314,14 +340,20 @@ class VideoReceiver:
         return time.time() - self._rec_t0 if self._rec_t0 else 0.0
 
     def _tap_record(self, frame: bytes) -> None:
-        fp = self._rec_fp
-        if not fp:
-            return
-        try:
-            fp.write(frame)
-            self.rec_bytes += len(frame)
-        except OSError:
-            self.stop_record()
+        # 锁内取句柄并写入：与 stop_record 的 close 互斥。
+        with self._rec_lock:
+            fp = self._rec_fp
+            if not fp:
+                return
+            try:
+                fp.write(frame)
+                self.rec_bytes += len(frame)
+            except (OSError, ValueError):
+                self._rec_fp = None
+                try:
+                    fp.close()
+                except OSError:
+                    pass
 
     # ─────────── 统计 ───────────
 

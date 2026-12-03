@@ -58,21 +58,24 @@ object QrFromVision {
             if (rowStride <= 0 || pixStride <= 0) return null
 
             val step = ceil(maxOf(w, h).toDouble() / targetMax).toInt().coerceAtLeast(1)
-            val ow = w / step
-            val oh = h / step
+            // ⚠️ 必须 ceil：原来 ow=w/step(floor) 分配数组，但循环按 ceil 写，
+            // 非整除分辨率（如 1280×720 + targetMax=600 → step=3）会越界，
+            // 被外层 catch 吞掉 → 扫码永远识别不出且无日志。
+            val ow = (w + step - 1) / step
+            val oh = (h + step - 1) / step
             if (ow < 32 || oh < 32) return null
 
             val gray = ByteArray(ow * oh)
             var idx = 0
-            var y = 0
-            while (y < h) {
-                val rowBase = y * rowStride
-                var x = 0
-                while (x < w) {
-                    gray[idx++] = buf.get(rowBase + x * pixStride)
-                    x += step
+            var sy = 0
+            while (sy < oh) {
+                val rowBase = sy * step * rowStride
+                var sx = 0
+                while (sx < ow) {
+                    gray[idx++] = buf.get(rowBase + sx * step * pixStride)
+                    sx++
                 }
-                y += step
+                sy++
             }
 
             val source = PlanarYUVLuminanceSource(gray, ow, oh, 0, 0, ow, oh, false)

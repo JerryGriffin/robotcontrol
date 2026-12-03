@@ -369,7 +369,9 @@ class VideoDecoder:
             except (OSError, ValueError):
                 buf = b""
             if not buf:
-                self._on_exit()
+                # 把"刚退出那个 proc"传进去：期间可能已 spawn 新进程，
+                # _on_exit 必须用旧 proc 读 stderr / 判断，不能读 self.proc。
+                self._on_exit(proc)
                 continue
 
             with self._lock:
@@ -395,10 +397,11 @@ class VideoDecoder:
             got += len(c)
         return b"".join(chunks)
 
-    def _on_exit(self) -> None:
+    def _on_exit(self, exited_proc=None) -> None:
         if not self.running:
             return
-        proc = self.proc
+        # 优先用调用方传入的"刚退出进程"；只有自己还没被替换时才碰 self.proc
+        proc = exited_proc if exited_proc is not None else self.proc
         err_txt = ""
         if proc:
             try:

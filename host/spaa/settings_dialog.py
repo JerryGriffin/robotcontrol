@@ -62,7 +62,9 @@ class SettingsDialog(QDialog):
         self.cb_mode = QComboBox()
         for key in ipcfg.MODE_ORDER:
             self.cb_mode.addItem(ipcfg.mode_label(key), key)
-        self.cb_mode.setCurrentIndex(max(0, ipcfg.MODE_ORDER.index(cfg.get("ip_mode", "RR1"))))
+        _mode = cfg.get("ip_mode", "RR1")
+        # list.index() 对非法值（手改配置/大小写不符）抛 ValueError，F2 直接打不开
+        self.cb_mode.setCurrentIndex(ipcfg.MODE_ORDER.index(_mode) if _mode in ipcfg.MODE_ORDER else 0)
         self.cb_mode.currentIndexChanged.connect(self._on_mode_changed)
         form.addRow("IP 模式", self.cb_mode)
 

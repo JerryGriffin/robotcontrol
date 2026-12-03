@@ -340,6 +340,11 @@ class NetLink:
         except (UnicodeDecodeError, json.JSONDecodeError):
             self.stats["rx_bad"] += 1
             return
+        # json.loads 成功但顶层不是对象（手机误发数组/标量）→ .get 抛
+        # AttributeError 会打死收包线程，整条非图传流静默失效。
+        if not isinstance(msg, dict):
+            self.stats["rx_bad"] += 1
+            return
         t = msg.get("t")
         if t == "settings":
             self.settings = msg.get("s") or {}

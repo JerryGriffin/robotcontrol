@@ -121,6 +121,11 @@ class CameraStreamer(
     private var openJob: Job? = null
     /** 图传 session 被意外关闭后的重建次数（上限 2 次，避免与视觉会话互相抢占死循环） */
     private var rebuildCount = 0
+    /**
+     * 实例内代次：每次 start() 递增。相机回调（onOpened/onClosed/onError）捕获它，
+     * 过期的回调直接丢弃——native openCamera 无法被 cancel，只能靠代次挡住迟到回调。
+     */
+    private var gen = 0
 
     /** 60fps 超表实验档是否已回退过一次（防止回退后再次失败形成死循环） */
     private var fpsFallbackTried = false
@@ -215,6 +220,7 @@ class CameraStreamer(
     fun start(cfg: Config) {
         if (running) stop()
         running = true
+        gen++
         rebuildCount = 0
         frameCount = 0; byteCount = 0; statWindowStart = System.currentTimeMillis()
 
@@ -292,19 +298,29 @@ class CameraStreamer(
             onLog("[图传] 编码就绪 ${cfg.width}x${cfg.height}@${cfg.fps} ${cfg.bitrate / 1000}kbps FEC=${cfg.fecPercentage}%")
             logCameraPipelineDepth(cfg)
 
+            val myGen = gen
             cameraManager.openCamera(
                 cfg.cameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(cd: CameraDevice) {
+                        // native openCamera 不可取消：stop() 后迟到的 onOpened 到这里，
+                        // 必须立刻关掉 device，否则泄漏 + 新旧实例争抢相机。
+                        if (!running || myGen != gen) { cd.close(); return }
                         camera = cd
                         // 先把 device 暴露给视觉分析（建独立第二会话），再建图传 session
                         cfg.onCameraReady?.invoke(cd)
                         buildSession(cd, cfg)
                     }
-                    override fun onDisconnected(cd: CameraDevice) { cd.close(); camera = null }
+                    override fun onDisconnected(cd: CameraDevice) {
+                        if (camera === cd) camera = null
+                        cd.close()
+                        if (running && myGen == gen) recoverLostSession(cfg)
+                    }
                     override fun onError(cd: CameraDevice, error: Int) {
-                        cd.close(); camera = null
+                        if (camera === cd) camera = null
+                        cd.close()
                         onLog("[图传] 相机错误 $error")
+                        if (running && myGen == gen) recoverLostSession(cfg)
                     }
                 },
                 handler,
@@ -366,6 +382,32 @@ class CameraStreamer(
         } catch (t: Throwable) {
             null
         }
+    }
+
+    /**
+     * 会话意外丢失后的统一恢复（onClosed / onError / onDisconnected / setRepeatingRequest 被抢占共用）。
+     *
+     * 关键：闭包里只使用**调用瞬间快照**的 device/cfg/gen，并校验那时的状态没变。
+     * 否则 400ms 延迟期间若发生 stop→start，会拿到新一轮的 device/cfg 重复建会话，
+     * 把真正需要的那条又挤掉——这正是"定格"的成因之一。
+     */
+    private fun recoverLostSession(cfg: Config) {
+        onLog("[图传] 会话意外中断（疑似视觉抢占/相机错误），正在恢复")
+        cfg.onSessionLost?.invoke()   // 通知上层关掉视觉第二路，图传独占相机
+        if (rebuildCount >= 2) {
+            onLog("[图传] 会话反复中断，已停止重建；请关闭视觉第二路或换支持并发的设备")
+            return
+        }
+        rebuildCount++
+        val myGen = gen
+        val cd = camera
+        val c = currentCfg ?: cfg
+        handler?.postDelayed({
+            // 代次 / running / 设备同一性三重校验：任一变化就是过期任务，放弃
+            if (!running || myGen != gen || camera !== cd || cd == null) return@postDelayed
+            runCatching { buildSession(cd, c) }
+                .onFailure { onLog("[图传] 重建会话失败：${it.message}") }
+        }, 400)
     }
 
     private fun buildSession(cd: CameraDevice, cfg: Config) {
@@ -487,8 +529,13 @@ class CameraStreamer(
                     onLog("[图传] 低延迟 ISP 被拒（${e.message}），已回退默认设置")
                 } catch (e: IllegalStateException) {
                     // 同一 CameraDevice 上另一条 session 建立时，HAL 可能把这条先关掉
-                    // （本机不支持双 session 并发时的表现）。直接放弃，不崩进程。
-                    onLog("[图传] 会话被关闭（${e.message}），本次请求放弃")
+                    // （本机不支持双 session 并发时的表现）。这正是"画面定格"的另一种表现：
+                    // session 配置成功但 repeating request 抛异常，onClosed 可能永远不来。
+                    // 必须主动走恢复流程，否则编码永久无输入帧。
+                    onLog("[图传] 会话被抢占（${e.message}），触发恢复")
+                    runCatching { s.close() }
+                    if (session === s) session = null
+                    recoverLostSession(cfg)
                     return
                 }
                 onLog("[图传] 推流中 → ${cfg.hostIp}:${cfg.videoPort}")
@@ -525,20 +572,7 @@ class CameraStreamer(
                 // 但 App 主线程、日志、网络都还活着（极具迷惑性）。
                 // 这里检测到"非主动停止"的关闭：通知上层关掉视觉第二路，并重建图传会话。
                 if (!running) return  // stop() 主动关闭，忽略
-                onLog("[图传] 会话被系统关闭（疑似视觉第二路抢占），正在恢复")
-                cfg.onSessionLost?.invoke()
-                if (rebuildCount >= 2) {
-                    onLog("[图传] 会话反复被抢占，已停止重建；请关闭视觉第二路或换支持并发的设备")
-                    return
-                }
-                rebuildCount++
-                handler?.postDelayed({
-                    val cd = camera
-                    val c = currentCfg
-                    if (!running || cd == null || c == null) return@postDelayed
-                    runCatching { buildSession(cd, c) }
-                        .onFailure { onLog("[图传] 重建会话失败：${it.message}") }
-                }, 400)
+                recoverLostSession(cfg)
             }
         }
 
@@ -623,14 +657,18 @@ class CameraStreamer(
             // 参数集（H.264 的 SPS/PPS；HEVC 的 VPS/SPS/PPS）缓存，拼到关键帧前，
             // 保证 PC 端拿到参数集才能起播（Sunshine 同思路）
             if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                pendingCsd = if (pendingCsd == null) bytes else pendingCsd!! + bytes
+                // 局部快照：stop() 在另一个线程把 pendingCsd 置 null，
+                // 直接 pendingCsd!! 会因 check-then-act 竞态 NPE 崩进程。
+                val csd = pendingCsd
+                pendingCsd = if (csd == null) bytes else csd + bytes
                 return
             }
 
             val key = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
             var payload = bytes
-            if (key && pendingCsd != null) {
-                payload = pendingCsd!! + bytes
+            val csd = pendingCsd   // 快照一次，后面只用局部变量
+            if (key && csd != null) {
+                payload = csd + bytes
                 // repeatCsdPerIdr=false（H.264 默认）时拼一次就清空，保持旧行为；
                 // =true（HEVC 默认）时**不清空**，每个 IDR 都重拼参数集——
                 // HEVC 参数集只在启动时输出一次，一旦首个 IDR 丢包，不清空就等于

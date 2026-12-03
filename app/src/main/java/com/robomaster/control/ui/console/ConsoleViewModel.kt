@@ -233,7 +233,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         attachNetStats()
         visionLink = VisionUdpLink(visionSettings, host = { settings.host }) { msg -> log(msg) }
             .also { it.start() }
-        log("控制台就绪：${state.host.ifBlank { "未配置上位机 IP" }}")
+        // 日志首行打版本：联调时一眼确认手机/上位机两端版本一致
+        val ver = runCatching {
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
+        }.getOrNull() ?: "?"
+        log("狼牙视觉 v$ver 控制台就绪：${state.host.ifBlank { "未配置上位机 IP" }}")
     }
 
     // ───────────────────────── 初始化 ─────────────────────────
@@ -424,8 +428,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onBitrateChange(v: String) {
         if (v.any { !it.isDigit() }) return
+        // 限制上限：startStream 里会 ×1000，输入过大会让 Int 溢出成负数 → 编码器配置失败
+        val kbps = v.toLongOrNull() ?: return
+        if (kbps < 1 || kbps > 40_000) return
         state = state.copy(bitrate = v)
-        settings.bitrateKbps = v.toIntOrNull() ?: 0
+        settings.bitrateKbps = kbps.toInt()
     }
 
     /** 雷达分包滑块：0..1 → 1/10/20 槽（40% 落在 10 槽档） */
@@ -614,6 +621,9 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 扫码识别到二维码后回主线程处理（视觉码流或临时会话都走这里） */
     private fun onScanHit(text: String) {
+        // 用户可能已点"停止扫码"或关窗：排在队列里的这次 post 必须丢弃，
+        // 否则会在取消后仍改写 IP / 切槽位。
+        if (!scanning) return
         // 临时扫码会话已不再需要相机，先关掉，把相机还给接下来的图传
         qrScanSession?.stop()
         qrScanSession = null
@@ -704,6 +714,9 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startStream() {
         if (state.streaming) return
+        // 防御：临时扫码会话若还开着（如粘贴码确认后没关），先释放相机再开图传
+        qrScanSession?.stop()
+        qrScanSession = null
         if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -730,7 +743,9 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         val fps = (state.fps ?: "${settings.fps} fps").substringBefore(' ').substringAfter('-').toIntOrNull()
             ?: settings.fps.coerceAtLeast(15)
         val codecMime = if (settings.codecIndex == 1) "video/hevc" else "video/avc"
-        val bitrate = state.bitrate.toIntOrNull()?.takeIf { it > 0 }?.times(1000)
+        // 用 Long 计算再 coerce，避免 Int 乘法溢出成负数（码率框误输入超大数字）
+        val bitrate = state.bitrate.toLongOrNull()?.takeIf { it > 0 }
+            ?.let { (it * 1000L).coerceIn(1_000_000L, 60_000_000L).toInt() }
             ?: (w.toLong() * h * fps / 10).coerceIn(1_000_000, 40_000_000).toInt()
         val mode = when (settings.encoderMode) {
             1 -> EncoderMode.FORCE_HW
@@ -914,6 +929,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
      * 只有「有视觉开关」或「开了画面预览」时才启动。
      */
     private fun startVisionSession(device: CameraDevice, w: Int, h: Int) {
+        // 双路并发已被判定不可用时，任何路径都不得再建第二路（否则反复抢占图传）
+        if (visionUnavailable) return
         val visionOn = visionSettings.deblurEnabled || visionSettings.smoothingEnabled ||
             visionSettings.deglareEnabled || visionSettings.highlandTargetEnabled ||
             visionSettings.baseTargetEnabled || visionSettings.trackingEnabled ||
@@ -931,7 +948,10 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         })
         val handler = Handler(thread.looper)
         val pipeline = visionPipeline
-        visionCamera = VisionCamera(
+        // 用单元素数组持有"本次会话实例"：onReady lambda 在构造期间就要引用它，
+        // Kotlin 不允许 val 自引用，故用容器间接捕获。
+        val camRef = arrayOfNulls<com.robomaster.control.vision.VisionCamera>(1)
+        val cam = VisionCamera(
             device = device,
             width = w,
             height = h,
@@ -970,18 +990,28 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             },
-            onReady = { visionWatchdog?.cancel() },
+            // 用会话实例令牌：onReady 可能早于下面 watchdog 赋值执行（handler 线程），
+            // 直接 cancel() 会取消旧 watchdog 或 null，导致新 watchdog 4s 后误杀健康会话。
+            onReady = {
+                mainHandler.post {
+                    if (visionCamera === camRef[0]) visionWatchdog?.cancel()
+                }
+            },
             onError = { msg -> log("[视觉] $msg") },
         )
-        visionCamera?.start()
+        camRef[0] = cam
+        visionCamera = cam
+        cam.start()
         state = state.copy(visionRunning = true, frameW = w, frameH = h)
         log("[视觉] 第二路码流 ${w}×${h}@${VISION_FPS}（仅分析，不带预览）")
         // 真机并发能力有限：4s 内没配好就认为这一路开不出来，关掉别占资源
         visionWatchdog?.cancel()
-        visionWatchdog = viewModelScope.launch {
+        val myGen = streamGen
+        visionWatchdog = viewModelScope.launch(Dispatchers.Main.immediate) {
             delay(4000)
-            if (visionCamera != null && state.visionRunning) {
-                visionCamera?.stop()
+            // 只处理"还是原来这一路、且代次没变"的情况
+            if (myGen == streamGen && visionCamera === cam && state.visionRunning) {
+                cam.stop()
                 visionCamera = null
                 state = state.copy(visionRunning = false)
                 log("[视觉] 第二路 4s 未就绪（本机不支持双会话并发），视觉分析暂停")
@@ -997,7 +1027,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         val gen = streamGen
         viewModelScope.launch(Dispatchers.Main.immediate) {
             delay(400)
-            if (gen == streamGen && state.streaming && currentDevice === device) {
+            // 延迟期间 onSessionLost 可能已把 visionUnavailable 置 true，必须复查
+            if (gen == streamGen && state.streaming && currentDevice === device && !visionUnavailable) {
                 startVisionSession(device, state.frameW, state.frameH)
             }
         }

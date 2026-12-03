@@ -141,10 +141,12 @@ class SpaaView(QOpenGLWidget):
 
 class MainWindow(QMainWindow):
 
+    APP_VERSION = "0.8.4"   # 与手机 APK / CHANGELOG 保持一致，联调时一眼确认版本
+
     def __init__(self, cfg: dict | None = None):
         super().__init__()
         self.cfg = cfg or cfgmod.load()
-        self.setWindowTitle("狼牙视觉 · 图传上位机")
+        self.setWindowTitle(f"狼牙视觉 · 图传上位机  v{self.APP_VERSION}")
         self.resize(1600, 900)
         self.setMinimumSize(1100, 620)
 

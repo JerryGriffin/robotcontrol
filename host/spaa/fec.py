@@ -30,6 +30,10 @@ def gf_mul(a: int, b: int) -> int:
 
 
 def gf_inv(a: int) -> int:
+    # 非法输入（a>=256 来自损坏的 pkt_idx）时 GF_LOG[a] 越界会抛
+    # IndexError 打死 rx 线程。返回 0 让上层解码失败并丢弃该帧即可。
+    if a <= 0 or a >= 256:
+        return 0
     return GF_EXP[255 - GF_LOG[a]]
 
 

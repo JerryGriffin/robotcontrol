@@ -916,6 +916,7 @@ private fun PairingDialog(vm: ConsoleViewModel, onDismiss: () -> Unit) {
         },
         confirmButton = {
             TextButton(onClick = {
+                vm.stopScan()   // 先关掉可能开着的临时扫码会话，释放相机给图传
                 val err = vm.applyPairingCode(code)
                 if (err == null) onDismiss() else error = err
             }) { Text("应用") }
