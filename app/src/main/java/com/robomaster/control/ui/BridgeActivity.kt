@@ -92,7 +92,7 @@ class BridgeActivity : AppCompatActivity() {
         s.serialPort = binding.etSerialPort.text.toString().toIntOrNull() ?: 8765
         s.dataPort = binding.etDataPort.text.toString().toIntOrNull() ?: 8766
         s.baud = binding.etBaud.text.toString().toIntOrNull() ?: 115200
-        s.fec = binding.etFec.text.toString().toIntOrNull() ?: 30
+        s.fec = binding.etFec.text.toString().toIntOrNull() ?: 10
         s.bitrateKbps = binding.etBitrate.text.toString().toIntOrNull() ?: 0
         s.codecIndex = binding.spCodec.selectedItemPosition
         s.encoderMode = binding.spEnc.selectedItemPosition
@@ -231,7 +231,7 @@ class BridgeActivity : AppCompatActivity() {
             else -> EncoderMode.AUTO_QUALCOMM
         }
         val mime = if (binding.spCodec.selectedItemPosition == 1) "video/hevc" else "video/avc"
-        val fec = binding.etFec.text.toString().toIntOrNull() ?: 30
+        val fec = binding.etFec.text.toString().toIntOrNull() ?: 10
         val host = binding.etHostIp.text.toString().trim()
         if (host.isBlank()) { log("[图传] 请填电脑 IP"); return }
         saveSettings()

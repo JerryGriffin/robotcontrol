@@ -245,6 +245,9 @@ class VideoDecoder:
             self.cfg["ffmpeg_path"],
             "-hide_banner", "-loglevel", "error",
             "-flags", "low_delay",
+            # v0.9.0：pipe 输入不做预缓冲，收到字节立刻解；否则 ffmpeg 会攒够
+            # 一段再吐帧，叠加 2.76MB/帧的传输造成肉眼可见的卡顿。
+            "-fflags", "+nobuffer",
             "-probesize", "32768", "-analyzeduration", "0",
         ]
         if hw != "none":

@@ -742,9 +742,15 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             ?: settings.fps.coerceAtLeast(15)
         val codecMime = if (settings.codecIndex == 1) "video/hevc" else "video/avc"
         // 用 Long 计算再 coerce，避免 Int 乘法溢出成负数（码率框误输入超大数字）
+        //
+        // 自动码率系数 1/4（v0.9.0）：旧值 1/10 在 720p30 只给 2.76Mbps，
+        // 拍屏幕/文字/网格这类高频细节时 H.264  quantization 会把细节全抹平——
+        // 用户实测的「模糊」主因。参考 Moonlight/Sunshine：720p30 给 8~10Mbps、
+        // 1080p30 给 15~20Mbps。1/4 对应 720p30≈6.9Mbps、1080p30≈15.5Mbps，
+        // 在赛事 WiFi (2.4G) 与 USB 直连之间取平衡；上限抬到 60Mbps 与手输一致。
         val bitrate = state.bitrate.toLongOrNull()?.takeIf { it > 0 }
             ?.let { (it * 1000L).coerceIn(1_000_000L, 60_000_000L).toInt() }
-            ?: (w.toLong() * h * fps / 10).coerceIn(1_000_000, 40_000_000).toInt()
+            ?: (w.toLong() * h * fps / 4).coerceIn(2_000_000, 60_000_000).toInt()
         val mode = when (settings.encoderMode) {
             1 -> EncoderMode.FORCE_HW
             2 -> EncoderMode.FORCE_SW

@@ -241,19 +241,32 @@ class CameraStreamer(
             configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
 
-    /** 低延迟编码参数：CBR + Surface 输入 + 实时优先级 + (硬编)KEY_LATENCY */
+    /**
+     * 低延迟编码参数：CBR + Surface 输入 + 实时优先级 + (硬编)KEY_LATENCY。
+     *
+     * v0.9.0 画质调整（对应用户反馈的「模糊」）：
+     *  - H.264 profile 从 Baseline 升到 High：High 才有 CABAC（上下文自适应二进制算术
+     *    编码），同等码率下比 Baseline 的 CAVLC 省 20~30% 码率；B 帧不影响——我们
+     *    没开 B 帧且 KEY_LATENCY=1，High 不会引入重排延迟。
+     *    上位机是 ffmpeg（支持 High/Main/Extended），不存在 Moonlight Baseline 兼容问题。
+     *  - GOP 2s → 1s：丢帧/花屏后最多 1 秒就能靠下一个 IDR 恢复清晰，而不是 2 秒。
+     *    CBR 下 IDR 会挤占后续 P 帧预算，但 [boostBitrateForIdr] 会临时抬 60% 码率补它。
+     *
+     * 保留 withProfile=false 重试：部分老设备/软编不支持 High，配置失败时退回默认
+     * profile（通常就是 Baseline），保证兼容性不退化。
+     */
     private fun buildFormat(cfg: Config, pick: EncoderPicker.Pick, withProfile: Boolean): MediaFormat =
         MediaFormat.createVideoFormat(cfg.codecMime, cfg.width, cfg.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, cfg.bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, cfg.fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             if (withProfile) {
                 if (cfg.codecMime == "video/hevc") {
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
                 } else {
-                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
                 }
             }
             setInteger(MediaFormat.KEY_PRIORITY, 0)

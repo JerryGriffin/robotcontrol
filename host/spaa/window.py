@@ -42,6 +42,10 @@ class SpaaView(QOpenGLWidget):
         self._seq = -1
         self._tex = 0
         self._tex_wh = (0, 0)
+        # v0.9.0：只有新帧到达时才上传纹理。paintGL 以 60fps 触发，但解码只有
+        # 30fps，旧实现每次都 glTexSubImage2D 上传 2.76MB → 165MB/s 的无谓拷贝，
+        # 是上位机卡顿的主因。这里记住上次上传的帧号，无新帧就复用 GPU 上已有纹理。
+        self._uploaded_seq = -1
 
     # ─────────── GL ───────────
 
@@ -62,6 +66,11 @@ class SpaaView(QOpenGLWidget):
     def set_frame(self, data: bytes, seq: int) -> None:
         self._frame = data
         self._seq = seq
+
+    def invalidate_texture(self) -> None:
+        """解码器换分辨率/重启后调用，强制下一帧重新 glTexImage2D。"""
+        self._uploaded_seq = -1
+        self._tex_wh = (0, 0)
 
     def video_rect(self) -> QRectF:
         """保持视频宽高比的居中矩形（letterbox）。宽高取解码器探测到的真实尺寸。"""
@@ -86,24 +95,30 @@ class SpaaView(QOpenGLWidget):
         gl.glClearColor(0.035, 0.045, 0.055, 1.0)
         gl.glClear(gl.GL_COLOR_BUFFER_BIT)
 
-        frame = self._frame
-        if frame:
-            w, h = self.win.dec.size()
-            if w <= 0 or h <= 0 or len(frame) != w * h * 3:
-                # 解码器刚换分辨率/重启，这一帧长度对不上：跳过，别上传错纹理
-                frame = None
-        if frame:
+        w, h = self.win.dec.size()
+        # v0.9.0：纹理上传节流。只有「新帧 + 没上传过」才搬 2.76MB 到 GPU；
+        # 60fps 重绘的其余帧直接复用已有纹理，CPU/PCIe 带宽砍掉一半。
+        upload = self._frame is not None and self._seq != self._uploaded_seq
+        if upload and (w <= 0 or h <= 0 or len(self._frame) != w * h * 3):
+            # 解码器刚换分辨率/重启，这一帧长度对不上：跳过，别上传错纹理
+            upload = False
+        if upload:
             # 每帧都要显式开启：上一帧收尾时为了不让 Qt 的字形纹理错绑，关掉了它
             gl.glEnable(gl.GL_TEXTURE_2D)
             gl.glBindTexture(gl.GL_TEXTURE_2D, self._tex)
             if self._tex_wh != (w, h):
                 gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGB, w, h, 0,
-                                gl.GL_RGB, gl.GL_UNSIGNED_BYTE, frame)
+                                gl.GL_RGB, gl.GL_UNSIGNED_BYTE, self._frame)
                 self._tex_wh = (w, h)
             else:
                 gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, w, h,
-                                   gl.GL_RGB, gl.GL_UNSIGNED_BYTE, frame)
+                                   gl.GL_RGB, gl.GL_UNSIGNED_BYTE, self._frame)
+            self._uploaded_seq = self._seq
 
+        # 有纹理就画（包括复用上一帧的），首次上传失败时 _tex_wh 仍为 (0,0) 不画
+        if self._tex_wh == (w, h) and w > 0 and h > 0:
+            gl.glEnable(gl.GL_TEXTURE_2D)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self._tex)
             r = self.video_rect()
             W = max(1, self.width())
             H = max(1, self.height())
@@ -141,7 +156,7 @@ class SpaaView(QOpenGLWidget):
 
 class MainWindow(QMainWindow):
 
-    APP_VERSION = "0.8.5"   # 与手机 APK / CHANGELOG 保持一致，联调时一眼确认版本
+    APP_VERSION = "0.9.0"   # 与手机 APK / CHANGELOG 保持一致，联调时一眼确认版本
 
     def __init__(self, cfg: dict | None = None):
         super().__init__()
@@ -207,6 +222,7 @@ class MainWindow(QMainWindow):
             self.cfg["decode_w"], self.cfg["decode_h"] = sz
             self.cam = CameraModel(self.cfg, sz[0], sz[1])
             self.hud = SpaaHud(self.cfg, self.cam)
+            self.view.invalidate_texture()   # 新分辨率必须重新 glTexImage2D
 
         aux = self.aux.snapshot()
         master = aux.get("master")

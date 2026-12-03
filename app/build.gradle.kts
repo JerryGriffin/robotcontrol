@@ -29,8 +29,8 @@ android {
         applicationId = "com.robomaster.control"
         minSdk = 24
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.8.5"
+        versionCode = 15
+        versionName = "0.9.0"
     }
 
     signingConfigs {

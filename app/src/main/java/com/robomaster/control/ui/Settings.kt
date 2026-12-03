@@ -55,8 +55,11 @@ class Settings private constructor(context: Context) {
         get() = sp.getInt("baud", 115200)
         set(v) = sp.edit().putInt("baud", v).apply()
 
+    /** FEC 冗余百分比。v0.9.0 默认 30→10：30% 会白吃掉 30% 带宽，
+     *  在码率本就吃紧时直接导致模糊；赛事 WiFi 通常丢包远低于 10%，
+     *  真遇到高丢包可在界面手动调到 20%/30%。 */
     var fec: Int
-        get() = sp.getInt("fec", 30)
+        get() = sp.getInt("fec", 10)
         set(v) = sp.edit().putInt("fec", v).apply()
 
     /** 码率 kbps，0 = 自动（宽×高×fps/10） */
