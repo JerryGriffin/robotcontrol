@@ -55,19 +55,25 @@ class CameraStreamer(
         @Deprecated("图传控制已改为 UDP 回发视频源地址") val controlPort: Int = 0,
         val previewSurface: Surface? = null,
         /**
-         * 相机就绪回调：CameraDevice 打开后触发（图传 session 建立之前）。
+         * 视觉/预览用的 ImageReader Surface，作为图传 session 的第二个 target。
          *
-         * 视觉分析走**独立的第二条 Camera2 会话**（见 VisionCamera）：
-         * 拿到 device 后自建 CaptureSession（独立 ImageReader target +
-         * 独立帧率），与图传码流互不干扰——图传 session 只含编码器
-         * 与预览 Surface，视觉分析降帧/降分辨率都不影响推流质量。
+         * ⚠️ 关键架构决定（v0.8.5）：不再建第二路 CaptureSession。两台 session 共用
+         * 一个 CameraDevice 时，不支持并发的设备会在建第二路时把图传 session 关掉
+         * （画面定格）。现在把视觉 ImageReader 直接挂进图传 session 的 targets，
+         * 一条 session 同时输出 [编码器, 视觉YUV]，从根上消除抢占。
+         * 上层负责从该 ImageReader 取帧做预览/视觉分析/扫码。
+         */
+        val visionSurface: Surface? = null,
+        /**
+         * 相机就绪回调：CameraDevice 打开后触发（图传 session 建立之前）。
+         * 保留给需要在相机打开时初始化链路的调用方；视觉/预览已改走 visionSurface，
+         * 不再依赖此回调建第二路会话。
          */
         val onCameraReady: ((CameraDevice) -> Unit)? = null,
         /**
          * 图传 session 被系统意外关闭（非 stop() 主动关）时回调。
-         * 典型原因：同一 CameraDevice 上又建了视觉第二路 session，设备不支持
-         * 并发会话 → HAL 把图传这条关掉 → 编码无输入 → 画面定格。
-         * 上层据此永久关掉视觉第二路，避免反复抢占。
+         * v0.8.5 起视觉走同一 session 的第二 target，不再有"第二路抢占"问题，
+         * 此回调保留给相机错误等其它场景的通知（上层可选）。
          */
         val onSessionLost: (() -> Unit)? = null,
         /**
@@ -414,6 +420,9 @@ class CameraStreamer(
         val targets = mutableListOf<Surface>()
         cfg.previewSurface?.let { targets += it }
         encSurface?.let { targets += it }
+        // 视觉/预览 ImageReader 作为第二个 target 挂进同一 session，
+        // 不再另建 CaptureSession（避免抢占导致图传画面定格）。
+        cfg.visionSurface?.let { targets += it }
         if (targets.isEmpty()) { onLog("[图传] 无输出 Surface"); return }
 
         // **读"实际"管线深度**（不是 REQUEST_PIPELINE_MAX_DEPTH 那个上限）。
@@ -626,6 +635,11 @@ class CameraStreamer(
                     }
                     outs += android.hardware.camera2.params.OutputConfiguration(encSurface!!).apply {
                         setStreamUseCase(useCase.toLong())
+                    }
+                    // 视觉/预览 ImageReader 必须也进 OutputConfigurations，
+                    // 否则支持 Stream Use Case 的设备上它不会成为 session target → 没预览帧。
+                    cfg.visionSurface?.let { vs ->
+                        outs += android.hardware.camera2.params.OutputConfiguration(vs)
                     }
                     cd.createCaptureSessionByOutputConfigurations(outs, sessionCb, handler)
                     started = true

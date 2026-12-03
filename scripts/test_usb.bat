@@ -10,7 +10,7 @@ setlocal enabledelayedexpansion
 set "SDK=%LOCALAPPDATA%\Android\Sdk"
 set "ADB=%SDK%\platform-tools\adb.exe"
 set "ROOT=%~dp0.."
-set "APK=%ROOT%\dist\langya-vision-0.8.4-release.apk"
+set "APK=%ROOT%\dist\langya-vision-0.8.5-release.apk"
 
 if not exist "%ADB%" (
   echo [ERROR] adb not found: %ADB%
@@ -35,7 +35,7 @@ echo   (If phone is on same WiFi, use the WiFi IP. If USB tethering on,
 echo    use the RNDIS / Local Area Connection IP.)
 
 echo.
-echo [3/5] Installing APK 0.8.4 ...
+echo [3/5] Installing APK 0.8.5 ...
 "%ADB%" install -r -g "%APK%"
 if errorlevel 1 (
   echo   Install failed - check USB connection and phone confirmation dialog.

@@ -4,6 +4,13 @@
     <!-- WLAN 图传 / 调试 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Android 14+/16 启动 connectedDevice 前台服务的硬性要求：
+         FOREGROUND_SERVICE_CONNECTED_DEVICE 之外还必须有任一"连接设备"权限被实际授予。
+         BLUETOOTH_CONNECT/SCAN 是危险权限要运行时弹窗，用户没授权就崩；
+         CHANGE_NETWORK_STATE / CHANGE_WIFI_STATE 是普通权限，安装即授予，
+         且 App 切 IP / 广播 switch_ip 本就需要它们。两个都在系统 anyOf 白名单里。 -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <!-- 摄像头硬编图传 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- BLE 备用流（API31+ 需运行时申请 CONNECT/SCAN） -->

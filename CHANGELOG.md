@@ -3,6 +3,30 @@
 本文档记录 RobotControl（狼牙视觉）的版本变更。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.8.5] — 2026-12-03（手机预览恢复 + 前台服务闪退修复）
+
+### 修复
+
+- **手机有画面但无法预览**（根因 + 架构改造）：v0.8.3 为修"图传定格"，在检测到双路抢占时
+  永久关掉了视觉第二路——而手机预览的 YUV 帧正是来自这条第二路，于是保住图传却没了预览。
+  现在**彻底取消第二路 CaptureSession**：视觉/预览用的 ImageReader 作为**图传 session 的第二个
+  target**（一条 session 同时输出编码器 + YUV reader），从根上消除同 device 双 session 抢占。
+  - `CameraStreamer.Config` 新增 `visionSurface`，`buildSession` 与 API33+ 的
+    `createCaptureSessionByOutputConfigurations` 两条路径都把它加进 targets。
+  - `ConsoleViewModel` 在 startStream 时创建 ImageReader（预览或视觉开启才建），帧处理
+    （预览 / 视觉分析 / 扫码）统一走 `processVisionFrame`，视觉分析节流到 ~15fps。
+  - 删掉 `VisionCamera` 第二路 session 及 `visionUnavailable` / `visionWatchdog` 等抢占补丁。
+  - 扫码复用改判断 `visionReader`；图传没跑仍用 `QrScanSession` 临时开相机。
+- **启动激光桥前台服务闪退**（Android 16 / targetSDK 36）：崩溃栈显示
+  `SecurityException: Starting FGS with type connectedDevice ... requires FOREGROUND_SERVICE_CONNECTED_DEVICE
+  + 任一连接设备权限`。清单已有前者和 BLUETOOTH_CONNECT/SCAN，但那是危险权限需运行时授权，
+  用户没授权就崩。新增 `CHANGE_NETWORK_STATE` / `CHANGE_WIFI_STATE`（普通权限安装即授予，
+  在系统 anyOf 白名单内，切 IP 本就需要）；`startForeground` 加 try-catch 兜底防定制 ROM 闪退。
+
+### 变更
+
+- 版本 0.8.4 → 0.8.5（versionCode 14），脚本与上位机版本号同步。
+
 ## [0.8.4] — 2026-12-03（全面排查：20+ 处鲁棒性修复）
 
 > 手机端 + 上位机双端代码全面排查，修掉崩溃/竞态/资源泄漏/边界条件。

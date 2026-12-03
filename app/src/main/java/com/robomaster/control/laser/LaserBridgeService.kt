@@ -34,7 +34,13 @@ class LaserBridgeService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startForeground(NOTIF_ID, buildNotification())
+        // Android 14+/16 对 connectedDevice 前台服务有硬性权限校验；某些定制 ROM
+        // 即使清单声明齐全也可能拒绝。兜底捕获，宁可没有前台通知也不能让整个 App 闪退。
+        try {
+            startForeground(NOTIF_ID, buildNotification())
+        } catch (e: Exception) {
+            android.util.Log.w("LaserBridgeSvc", "startForeground 失败（前台保活不可用，桥仍可运行）: ${e.message}")
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

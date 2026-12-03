@@ -9,6 +9,8 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.graphics.ImageFormat
+import android.media.ImageReader
 import android.os.BatteryManager
 import android.os.Handler
 import android.os.HandlerThread
@@ -149,6 +151,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     private var previewTick = 0
+    private var analysisTick = 0
 
     /** 扫码状态：为 true 时视觉会话的每一帧都会顺带解一次二维码（节流 [SCAN_EVERY]） */
     @Volatile
@@ -174,7 +177,12 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     // ── 运行期对象 ──
     private var streamer: CameraStreamer? = null
     private var currentDevice: CameraDevice? = null
-    private var visionCamera: VisionCamera? = null
+    /**
+     * 视觉/预览帧来源：挂在**图传 session**上的 ImageReader（v0.8.5）。
+     * 不再另建第二路 CaptureSession——同一 device 双 session 在不支持并发的设备上
+     * 会互相抢占，导致图传画面定格。现在一条 session 同时输出编码器 + 这个 YUV reader。
+     */
+    private var visionReader: ImageReader? = null
     private var visionPipeline: VisionPipeline? = null
     private var visionThread: HandlerThread? = null
     private var laserRunning = false
@@ -187,22 +195,12 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
      */
     private var visionLink: VisionUdpLink? = null
 
-    /** 第二路会话看门狗：4s 未就绪就关掉（真机并发受限时避免白占相机资源） */
-    private var visionWatchdog: Job? = null
-
     /**
-     * 每次 startStream 递增的代次。相机回调 / delay(900) 的视觉会话都带上它，
-     * 过期后直接丢弃——修复"重连时用已关闭的旧 device 建会话"导致的闪退。
+     * 每次 startStream 递增的代次。图传帧回调 / 相机回调带上它，
+     * 过期后直接丢弃——修复"重连时用已关闭的旧 device/旧 reader"导致的闪退。
      */
     private var streamGen = 0
     private fun nextGen(): Int = ++streamGen
-
-    /**
-     * 本机不支持图传+视觉双路并发时置 true：永久关闭视觉第二路，
-     * 保证图传 session 不再被抢占（画面定格的根本原因）。
-     */
-    @Volatile
-    private var visionUnavailable = false
 
 
     // 下行码率：按 60B 槽数估算（rxPackets 每秒增量 × 槽长）
@@ -510,8 +508,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         settings.previewOn = on
         log("[预览] ${if (on) "开" else "关"}画面预览")
         if (!on) previewFrame = null
-        // 预览来自视觉会话：只重建这一路，不动图传编码
-        if (state.streaming) restartVisionSession()
+        // 预览帧来自图传 session 的 ImageReader，一直挂着，切开关只需改标志，
+        // 不再重建相机会话（也就不会抢占图传）。
     }
 
     fun toggleAdaptiveKf(on: Boolean) {
@@ -563,22 +561,22 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        // ── 图传在跑：复用视觉码流 ──
+        // ── 图传在跑：复用图传 session 的视觉帧 ──
         if (state.streaming) {
-            if (!state.visionRunning) {
+            if (visionReader == null) {
                 state = state.copy(
                     scanning = false,
                     scanApplied = false,
-                    scanMsg = "图传占着相机、视觉第二路没起来：请先停止图传，再扫码",
+                    scanMsg = "图传在跑但没有视觉帧通道（预览和视觉都关着）：先开画面预览，或停止图传再扫码",
                 )
-                log("[扫码] 图传在跑但视觉码流不可用，无法复用")
+                log("[扫码] 图传在跑但无视觉帧通道，无法复用")
                 return
             }
             scanning = true
             scanHit = false
             scanTick = 0
             state = state.copy(scanning = true, scanApplied = false, scanMsg = "把上位机二维码对准镜头…")
-            log("[扫码] 从视觉码流识别二维码（每 $SCAN_EVERY 帧试一次，不占额外相机）")
+            log("[扫码] 从图传帧识别二维码（每 $SCAN_EVERY 帧试一次，不占额外相机）")
             return
         }
 
@@ -766,10 +764,43 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        // 本轮代次：相机回调 / delay 协程带上它，重连时过期的直接丢弃，
-        // 避免用已关闭的旧 device 建会话导致闪退。
+        // 本轮代次：相机回调带上它，重连时过期的直接丢弃
         val gen = nextGen()
-        visionUnavailable = false   // 新一轮允许再试一次视觉第二路
+
+        val visionOn = visionSettings.deblurEnabled || visionSettings.smoothingEnabled ||
+            visionSettings.deglareEnabled || visionSettings.highlandTargetEnabled ||
+            visionSettings.baseTargetEnabled || visionSettings.trackingEnabled ||
+            visionSettings.autoFireEnabled || visionSettings.navigationEnabled
+        if (visionOn && visionPipeline == null) visionPipeline = VisionPipeline(visionSettings)
+
+        // ── 视觉/预览 ImageReader：挂进图传 session 当第二个 target ──
+        // 只有当"要预览"或"有视觉开关"时才建，避免无谓的第二路开销。
+        val thread = (visionThread ?: HandlerThread("vision-camera").also {
+            it.start(); visionThread = it
+        })
+        val vHandler = Handler(thread.looper)
+        val pipeline = visionPipeline
+        if (state.previewOn || visionOn) {
+            // maxImages=3：图传 30fps 出帧，视觉分析 15fps，留缓冲不阻塞 HAL
+            val reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 3)
+            reader.setOnImageAvailableListener({ r ->
+                val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                try {
+                    if (gen != streamGen) return@setOnImageAvailableListener
+                    processVisionFrame(image, w, h, pipeline)
+                } catch (e: Exception) {
+                    android.util.Log.w(TAG, "图传帧视觉处理异常: ${e.message}")
+                } finally {
+                    image.close()
+                }
+            }, vHandler)
+            visionReader = reader
+            log("[视觉] 图传帧复用：ImageReader ${w}×${h} 挂入图传 session（无第二路相机）")
+        } else {
+            visionReader = null
+        }
+        // 视觉帧通道就绪（供扫码复用判断 + HUD 显示）
+        state = state.copy(visionRunning = visionReader != null)
 
         val cfg = CameraStreamer.Config(
             cameraId = "0",
@@ -785,35 +816,9 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             controlPort = vPort,   // 与视频同号：图传控制不再单独维护一个端口
             adaptiveKeyframe = state.adaptiveKf,
             repeatCsd = settings.repeatCsd,
-            onSessionLost = {
-                // 图传 session 被视觉第二路抢占关闭 → 关掉视觉，保住图传主线。
-                viewModelScope.launch(Dispatchers.Main.immediate) {
-                    if (gen != streamGen) return@launch
-                    visionUnavailable = true
-                    visionCamera?.stop()
-                    visionCamera = null
-                    visionWatchdog?.cancel()
-                    visionWatchdog = null
-                    state = state.copy(visionRunning = false)
-                    log("[图传] 本机不支持双路并发：已关闭本地预览/视觉第二路，图传保持独占相机")
-                }
-            },
+            visionSurface = visionReader?.surface,
             onCameraReady = { device ->
-                if (gen != streamGen) return@Config
-                currentDevice = device
-                viewModelScope.launch(Dispatchers.Main.immediate) {
-                    // 等图传 session 稳定（repeating request 已提交）再建第二路：
-                    // 同时建会让 HAL 把先建的 session 关掉，导致图传起不来。
-                    delay(900)
-                    // 三重校验：代次未过期、仍在推流、device 还是当前这个。
-                    // 重连时旧协程的 delay 到期会走到这里，必须丢掉，否则闪退。
-                    if (gen != streamGen || !state.streaming || currentDevice !== device) return@launch
-                    if (visionUnavailable) {
-                        log("[视觉] 双路并发不可用，跳过第二路（图传优先）")
-                        return@launch
-                    }
-                    startVisionSession(device, w, h)
-                }
+                if (gen == streamGen) currentDevice = device
             },
         )
 
@@ -833,11 +838,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun stopStream() {
-        streamGen++   // 作废所有在途相机回调 / 延迟协程，防止重连竞态闪退
-        visionWatchdog?.cancel()
-        visionWatchdog = null
-        visionCamera?.stop()
-        visionCamera = null
+        streamGen++   // 作废所有在途帧回调 / 相机回调，防止重连竞态闪退
+        // 先关视觉 reader 的回调，再停图传 session，避免 reader 被关时还在取帧
+        visionReader?.setOnImageAvailableListener(null, null)
+        visionReader?.close()
+        visionReader = null
         currentDevice = null
         streamer?.stop()
         streamer = null
@@ -925,111 +930,41 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }.getOrNull()
 
     /**
-     * 第二路码流（视觉会话）：YUV 帧既喂视觉管线、又降采样一份给界面当预览。
-     * 只有「有视觉开关」或「开了画面预览」时才启动。
+     * 处理图传 session 出的一帧 YUV（v0.8.5 起视觉/预览与图传共用一条 session）。
+     *
+     * 原来这里由独立的 VisionCamera 第二路 session 供帧，抢占图传导致画面定格；
+     * 现在 ImageReader 挂在图传 session 的 targets 里，帧从 [visionReader] 来，
+     * 预览 / 视觉分析 / 扫码全部复用这一帧，不再开第二路相机。
      */
-    private fun startVisionSession(device: CameraDevice, w: Int, h: Int) {
-        // 双路并发已被判定不可用时，任何路径都不得再建第二路（否则反复抢占图传）
-        if (visionUnavailable) return
-        val visionOn = visionSettings.deblurEnabled || visionSettings.smoothingEnabled ||
-            visionSettings.deglareEnabled || visionSettings.highlandTargetEnabled ||
-            visionSettings.baseTargetEnabled || visionSettings.trackingEnabled ||
-            visionSettings.autoFireEnabled || visionSettings.navigationEnabled
-        if (!visionOn && !state.previewOn) {
-            state = state.copy(visionRunning = false)
-            return
-        }
-        if (visionOn && visionPipeline == null) {
-            visionPipeline = VisionPipeline(visionSettings)
-        }
-        val thread = (visionThread ?: HandlerThread("vision-camera").also {
-            it.start()
-            visionThread = it
-        })
-        val handler = Handler(thread.looper)
-        val pipeline = visionPipeline
-        // 用单元素数组持有"本次会话实例"：onReady lambda 在构造期间就要引用它，
-        // Kotlin 不允许 val 自引用，故用容器间接捕获。
-        val camRef = arrayOfNulls<com.robomaster.control.vision.VisionCamera>(1)
-        val cam = VisionCamera(
-            device = device,
-            width = w,
-            height = h,
-            fps = VISION_FPS,
-            handler = handler,
-            previewSurface = null,
-            onFrame = { image ->
-                // 扫码优先：视觉会话本来就在出帧，直接借 Y 平面解二维码，
-                // 不新开摄像头 → 图传/视觉都不受影响（这就是"从视觉里取视频流"）。
-                if (scanning && !scanHit) {
-                    if (++scanTick % SCAN_EVERY == 0) {
-                        val text = com.robomaster.control.net.QrFromVision.decode(image, w, h)
-                        if (text != null) {
-                            scanHit = true
-                            mainHandler.post { onScanHit(text) }
-                        }
-                    }
+    private fun processVisionFrame(image: android.media.Image, w: Int, h: Int, pipeline: VisionPipeline?) {
+        // 扫码优先：复用图传帧的 Y 平面解二维码，不另开相机
+        if (scanning && !scanHit) {
+            if (++scanTick % SCAN_EVERY == 0) {
+                val text = com.robomaster.control.net.QrFromVision.decode(image, w, h)
+                if (text != null) {
+                    scanHit = true
+                    mainHandler.post { onScanHit(text) }
                 }
-                // 预览：从同一帧 YUV 降采样 + 旋转 90° + 居中裁 16:9，每 3 帧更新一次
-                if (state.previewOn) {
-                    if (++previewTick % PREVIEW_EVERY == 0) {
-                        buildPreviewBitmap(image, w, h)?.let { bmp ->
-                            mainHandler.post { previewFrame = bmp }
-                        }
-                    }
-                }
-                if (pipeline == null) return@VisionCamera
-                val rgb = VisionCamera.yuv420ToRgb(image, w, h)
-                val result = runCatching { pipeline.process(rgb, w, h) }.getOrNull() ?: return@VisionCamera
-                if (result.processed) {
-                    // 只有真正重算的帧才上行，节流帧复用旧结果，避免虚高帧率与重复开火
-                    visionLink?.sendVision(result, w, h, VISION_FPS.toFloat())
-                    result.fireCommand?.takeIf { it.shouldFire }?.let { fc ->
-                        sendVisionCommand(FireController.serialize(fc))
-                        log("[视觉] 开火 ${fc.reason}")
-                    }
-                }
-            },
-            // 用会话实例令牌：onReady 可能早于下面 watchdog 赋值执行（handler 线程），
-            // 直接 cancel() 会取消旧 watchdog 或 null，导致新 watchdog 4s 后误杀健康会话。
-            onReady = {
-                mainHandler.post {
-                    if (visionCamera === camRef[0]) visionWatchdog?.cancel()
-                }
-            },
-            onError = { msg -> log("[视觉] $msg") },
-        )
-        camRef[0] = cam
-        visionCamera = cam
-        cam.start()
-        state = state.copy(visionRunning = true, frameW = w, frameH = h)
-        log("[视觉] 第二路码流 ${w}×${h}@${VISION_FPS}（仅分析，不带预览）")
-        // 真机并发能力有限：4s 内没配好就认为这一路开不出来，关掉别占资源
-        visionWatchdog?.cancel()
-        val myGen = streamGen
-        visionWatchdog = viewModelScope.launch(Dispatchers.Main.immediate) {
-            delay(4000)
-            // 只处理"还是原来这一路、且代次没变"的情况
-            if (myGen == streamGen && visionCamera === cam && state.visionRunning) {
-                cam.stop()
-                visionCamera = null
-                state = state.copy(visionRunning = false)
-                log("[视觉] 第二路 4s 未就绪（本机不支持双会话并发），视觉分析暂停")
             }
         }
-    }
-
-    private fun restartVisionSession() {
-        if (visionUnavailable) return   // 双路并发不可用，别再抢占图传
-        visionCamera?.stop()
-        visionCamera = null
-        val device = currentDevice ?: return
-        val gen = streamGen
-        viewModelScope.launch(Dispatchers.Main.immediate) {
-            delay(400)
-            // 延迟期间 onSessionLost 可能已把 visionUnavailable 置 true，必须复查
-            if (gen == streamGen && state.streaming && currentDevice === device && !visionUnavailable) {
-                startVisionSession(device, state.frameW, state.frameH)
+        // 预览：同一帧 YUV 降采样 + 旋转 + 居中裁 16:9
+        if (state.previewOn) {
+            if (++previewTick % PREVIEW_EVERY == 0) {
+                buildPreviewBitmap(image, w, h)?.let { bmp ->
+                    mainHandler.post { previewFrame = bmp }
+                }
+            }
+        }
+        if (pipeline == null) return
+        // 视觉分析节流：图传 30fps，分析保持 ~15fps，避免 CPU 翻倍
+        if (++analysisTick % ANALYSIS_EVERY != 0) return
+        val rgb = VisionCamera.yuv420ToRgb(image, w, h)
+        val result = runCatching { pipeline.process(rgb, w, h) }.getOrNull() ?: return
+        if (result.processed) {
+            visionLink?.sendVision(result, w, h, VISION_FPS.toFloat())
+            result.fireCommand?.takeIf { it.shouldFire }?.let { fc ->
+                sendVisionCommand(FireController.serialize(fc))
+                log("[视觉] 开火 ${fc.reason}")
             }
         }
     }
@@ -1131,14 +1066,17 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        private const val TAG = "LangyaConsole"
         const val VISION_FPS = 15
         /** 预览位图尺寸（16:9，够看清即可）与更新间隔（每 N 帧） */
         private const val PREVIEW_W = 480
         private const val PREVIEW_H = 270
         private const val PREVIEW_EVERY = 3
 
-        /** 扫码节流：15fps 视觉流里每 6 帧解一次（≈2.5 次/秒），够扫又不拖慢视觉 */
+        /** 扫码节流：30fps 图传流里每 6 帧解一次（≈5 次/秒），够扫又不拖慢视觉 */
         private const val SCAN_EVERY = 6
+        /** 视觉分析节流：图传 30fps，每 2 帧分析一次 ≈15fps（原 VISION_FPS） */
+        private const val ANALYSIS_EVERY = 2
         private const val LOG_CAP = 300
 
         val CODEC_OPTIONS = listOf("H.264 (AVC)", "H.265 (HEVC)")
