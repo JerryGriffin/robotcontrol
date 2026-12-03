@@ -156,7 +156,7 @@ class SpaaView(QOpenGLWidget):
 
 class MainWindow(QMainWindow):
 
-    APP_VERSION = "0.9.0"   # 与手机 APK / CHANGELOG 保持一致，联调时一眼确认版本
+    APP_VERSION = "0.9.1"   # 与手机 APK / CHANGELOG 保持一致，联调时一眼确认版本
 
     def __init__(self, cfg: dict | None = None):
         super().__init__()

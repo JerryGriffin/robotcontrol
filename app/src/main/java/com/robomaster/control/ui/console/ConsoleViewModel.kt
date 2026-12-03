@@ -55,6 +55,19 @@ import java.util.Locale
 /** 一条运行日志 */
 data class LogLine(val time: String, val text: String)
 
+/**
+ * 手机端预览上叠加的检测框（YOLO 风格红框）。
+ * 坐标已经是**预览位图坐标系**（[PREVIEW_W]×[PREVIEW_H]），Compose 叠层
+ * 只需按 Image 实际显示尺寸等比缩放即可，不必再做旋转/裁切换算。
+ */
+data class PreviewBox(
+    val cx: Float,
+    val cy: Float,
+    val size: Float,
+    val isHighland: Boolean,
+    val conf: Float,
+)
+
 /** 控制台界面状态：界面只读，所有动作走 ViewModel */
 data class ConsoleState(
     // ── 连接配置（与 SharedPreferences 双向同步）──
@@ -150,8 +163,41 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     var previewFrame by mutableStateOf<ImageBitmap?>(null)
         private set
 
+    /** 预览上的 YOLO 红框（位图坐标系），随检测帧更新 */
+    var previewBoxes by mutableStateOf<List<PreviewBox>>(emptyList())
+        private set
+
     private var previewTick = 0
     private var analysisTick = 0
+
+    /**
+     * 图像坐标 → 预览位图坐标。与 [buildPreviewBitmap] 的旋转 + 居中裁 16:9 完全同一套：
+     * 先把源点按旋转矩阵变换到「旋转后画布」，再减去裁切偏移、缩放到 480×270。
+     * 返回 null 表示点落在裁掉的黑边区域。
+     */
+    private fun toPreviewCoord(sx: Double, sy: Double, w: Int, h: Int): Pair<Float, Float>? {
+        val rot = settings.previewRotation
+        val rx: Double
+        val ry: Double
+        when (((rot % 360) + 360) % 360) {
+            0 -> { rx = sx; ry = sy }
+            90 -> { rx = h - 1 - sy; ry = sx }
+            180 -> { rx = w - 1 - sx; ry = h - 1 - sy }
+            270 -> { rx = sy; ry = w - 1 - sx }
+            else -> { rx = sx; ry = sy }
+        }
+        val rw = if (rot % 180 == 0) w.toFloat() else h.toFloat()
+        val rh = if (rot % 180 == 0) h.toFloat() else w.toFloat()
+        var cw = rw
+        var ch = rw * 9f / 16f
+        if (ch > rh) { ch = rh; cw = rh * 16f / 9f }
+        val cx0 = (rw - cw) / 2f
+        val cy0 = (rh - ch) / 2f
+        val px = ((rx - cx0) / cw * PREVIEW_W).toFloat()
+        val py = ((ry - cy0) / ch * PREVIEW_H).toFloat()
+        if (px < 0f || px > PREVIEW_W || py < 0f || py > PREVIEW_H) return null
+        return px to py
+    }
 
     /** 扫码状态：为 true 时视觉会话的每一帧都会顺带解一次二维码（节流 [SCAN_EVERY]） */
     @Volatile
@@ -858,6 +904,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         visionPipeline = null
         state = state.copy(streaming = false, visionRunning = false, fpsLive = 0f, upKbps = 0f)
         previewFrame = null
+        previewBoxes = emptyList()
         log("[图传] 已停止")
     }
 
@@ -967,6 +1014,30 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         val rgb = VisionCamera.yuv420ToRgb(image, w, h)
         val result = runCatching { pipeline.process(rgb, w, h) }.getOrNull() ?: return
         if (result.processed) {
+            // 手机预览的 YOLO 红框：把检测框映射到预览位图坐标（480×270），
+            // 回主线程更新，Compose 叠层按 Image 实际尺寸等比画框。
+            if (state.previewOn) {
+                val boxes = result.targets.take(MAX_PREVIEW_BOXES).mapNotNull { t ->
+                    val c = toPreviewCoord(t.cx, t.cy, w, h) ?: return@mapNotNull null
+                    // 框边长：源像素尺寸按同一缩放系数换算到预览位图
+                    val rot = settings.previewRotation
+                    val rw = if (rot % 180 == 0) w.toFloat() else h.toFloat()
+                    val rh = if (rot % 180 == 0) h.toFloat() else w.toFloat()
+                    var cw = rw
+                    var ch = rw * 9f / 16f
+                    if (ch > rh) { ch = rh; cw = rh * 16f / 9f }
+                    val sxScale = PREVIEW_W / cw
+                    val sizePx = (t.pixelSize * sxScale).toFloat().coerceIn(6f, PREVIEW_W.toFloat())
+                    PreviewBox(
+                        cx = c.first,
+                        cy = c.second,
+                        size = sizePx,
+                        isHighland = t.type == com.robomaster.control.vision.detect.TargetDetector.Target.Type.HIGHLAND,
+                        conf = t.confidence.toFloat(),
+                    )
+                }
+                mainHandler.post { previewBoxes = boxes }
+            }
             visionLink?.sendVision(result, w, h, VISION_FPS.toFloat())
             result.fireCommand?.takeIf { it.shouldFire }?.let { fc ->
                 sendVisionCommand(FireController.serialize(fc))
@@ -1083,6 +1154,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         private const val SCAN_EVERY = 6
         /** 视觉分析节流：图传 30fps，每 2 帧分析一次 ≈15fps（原 VISION_FPS） */
         private const val ANALYSIS_EVERY = 2
+        /** 预览上最多画几个框，防止目标爆炸时叠层刷爆 */
+        private const val MAX_PREVIEW_BOXES = 16
         private const val LOG_CAP = 300
 
         val CODEC_OPTIONS = listOf("H.264 (AVC)", "H.265 (HEVC)")

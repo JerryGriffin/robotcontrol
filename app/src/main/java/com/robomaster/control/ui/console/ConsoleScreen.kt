@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -61,6 +62,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -819,16 +826,67 @@ private fun PreviewPanel(vm: ConsoleViewModel, modifier: Modifier = Modifier) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
                     )
-                    frame != null -> Image(
-                        bitmap = frame,
-                        contentDescription = "本地预览",
-                        contentScale = ContentScale.Crop,
+                    frame != null -> Box(
                         modifier = Modifier
                             .fillMaxHeight()
                             .aspectRatio(16f / 9f)
                             .clip(RoundedCornerShape(8.dp))
                             .background(MaterialTheme.colorScheme.inverseSurface),
-                    )
+                    ) {
+                        Image(
+                            bitmap = frame,
+                            contentDescription = "本地预览",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        // YOLO 风格红框叠层：框坐标是预览位图坐标（480×270），
+                        // 这里按 Canvas 实际尺寸等比缩放，与 Image 的 Crop 对齐。
+                        val boxes = vm.previewBoxes
+                        if (boxes.isNotEmpty()) {
+                            val measurer = rememberTextMeasurer()
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val sx = size.width / 480f
+                                val sy = size.height / 270f
+                                val red = Color(255, 56, 56, 235)
+                                for (b in boxes) {
+                                    val cx = b.cx * sx
+                                    val cy = b.cy * sy
+                                    val halfW = b.size * sx / 2f
+                                    val halfH = b.size * sy / 2f
+                                    drawRect(
+                                        color = red,
+                                        topLeft = Offset(cx - halfW, cy - halfH),
+                                        size = Size(halfW * 2f, halfH * 2f),
+                                        style = Stroke(width = 2.5f),
+                                    )
+                                    // 中心十字
+                                    val arm = minOf(halfW, halfH) * 0.35f
+                                    drawLine(red, Offset(cx - arm, cy), Offset(cx + arm, cy), 1.5f)
+                                    drawLine(red, Offset(cx, cy - arm), Offset(cx, cy + arm), 1.5f)
+                                    // 顶部类别标签条（高地=亮红，基地=橙红）
+                                    val label = if (b.isHighland) "高地 ${(b.conf * 100).toInt()}%" else "基地 ${(b.conf * 100).toInt()}%"
+                                    val barH = 18f * sy
+                                    val barW = label.length * 9f * sx
+                                    val barTop = (cy - halfH - barH).coerceAtLeast(0f)
+                                    val barColor = if (b.isHighland) Color(255, 48, 48, 235) else Color(255, 92, 30, 235)
+                                    drawRect(
+                                        color = barColor,
+                                        topLeft = Offset(cx - halfW, barTop),
+                                        size = Size(barW, barH),
+                                    )
+                                    drawText(
+                                        textMeasurer = measurer,
+                                        text = label,
+                                        topLeft = Offset(cx - halfW + 3f * sx, barTop + 1f * sy),
+                                        style = androidx.compose.ui.text.TextStyle(
+                                            color = Color.White,
+                                            fontSize = (11f * sy).sp,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
                     else -> Text(
                         "等待画面…（视觉链路出帧后显示）",
                         style = MaterialTheme.typography.bodySmall,

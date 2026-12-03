@@ -372,6 +372,10 @@ class SpaaHud:
         ox = vrect.x() + (vrect.width() - fw * scale) / 2
         oy = vrect.y() + (vrect.height() - fh * scale) / 2
 
+        # YOLO 风格：完整红框 + 顶部类别标签条（v0.9.1）。
+        # 旧实现只画四角、且基地靶是黄色，识别到了也不够醒目；统一成目标检测
+        # 通用的红框 + 填充标签，操作手一眼就能看出「这是算法认出来的靶」。
+        yolo_red = QColor(255, 48, 48, 235)
         for t in (vis.get("targets") or []):
             try:
                 cx = float(t["cx"]) * scale + ox
@@ -380,17 +384,40 @@ class SpaaHud:
                 h = float(t["h"]) * scale
             except (KeyError, TypeError, ValueError):
                 continue
+            if w <= 1 or h <= 1:
+                continue
             conf = _safe_float(t.get("conf", 0))
-            kind = "高地" if t.get("type") == "highland" else "基地"
-            col = self.c_crit if t.get("type") == "highland" else self.c_warn
+            kind = "高地靶" if t.get("type") == "highland" else "基地靶"
 
             r = QRectF(cx - w / 2, cy - h / 2, w, h)
-            p.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 200), 1.4))
-            self._corner_box(p, r, min(w, h) * 0.28)
+            # 完整矩形红框，2.2px 比旧 1.4px 粗，远处小靶也看得见
+            p.setPen(QPen(yolo_red, 2.2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(r)
+            # 中心十字（YOLO 常见：标出检测中心，便于核对瞄准点）
+            arm = min(w, h) * 0.12
+            p.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
+            p.drawLine(QPointF(cx, cy - arm), QPointF(cx, cy + arm))
 
+            # 顶部标签条：红底白字，写「类别 置信度 距离」
             dist = t.get("dist_mm")
-            label = f"{kind} {_fmt_dist(dist) if dist else ''} {conf * 100:.0f}%"
-            self._shadow_text(p, r.left() + 2, r.top() - 9, label, col, 13, True, False)
+            parts = [kind, f"{conf * 100:.0f}%"]
+            if dist:
+                parts.append(_fmt_dist(dist))
+            label = " ".join(parts)
+            f = self._font(12, True, False)
+            p.setFont(f)
+            tw = p.fontMetrics().width(label)
+            th = p.fontMetrics().height()
+            lab_w, lab_h = tw + 10, th + 4
+            lab_y = r.top() - lab_h if r.top() - lab_h > 2 else r.top()
+            lab = QRectF(r.left(), lab_y, lab_w, lab_h)
+            p.setPen(Qt.NoPen)
+            p.setBrush(yolo_red)
+            p.drawRect(lab)
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(QPointF(lab.left() + 5, lab.bottom() - 3), label)
+            p.setBrush(Qt.NoBrush)
 
     def _corner_box(self, p: QPainter, r: QRectF, k: float) -> None:
         x1, y1, x2, y2 = r.left(), r.top(), r.right(), r.bottom()
