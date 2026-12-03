@@ -1033,7 +1033,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                         cy = c.second,
                         size = sizePx,
                         isHighland = t.type == com.robomaster.control.vision.detect.TargetDetector.Target.Type.HIGHLAND,
-                        conf = t.confidence.toFloat(),
+                        conf = t.confidence.toFloat().coerceIn(0f, 1f),
                     )
                 }
                 mainHandler.post { previewBoxes = boxes }

@@ -25,3 +25,14 @@ keystore/
 
 # 上位机本地 ffmpeg（大二进制，不入库）
 host/bin/
+
+# YOLO 训练中间产物（保留 data/scripts/weights/*.pt 与 results.png）
+training/runs/targets_solidworks/weights/
+training/runs/*/args.yaml
+training/runs/*/results.csv
+training/runs/*/train_batch*.jpg
+training/runs/*/val_batch*.jpg
+training/runs/*/confusion_matrix*.png
+training/runs/*/Box*.png
+training/runs/*/labels.jpg
+training/weights/yolov8n.pt

@@ -82,7 +82,7 @@ class VisionUdpLink(
                     .put("cy", finite(target.cy))
                     .put("w", finite(target.pixelSize))
                     .put("h", finite(target.pixelSize))
-                    .put("conf", finite(target.confidence))
+                    .put("conf", finite(target.confidence).coerceIn(0.0, 1.0))
             )
         }
         root.put("targets", targets)

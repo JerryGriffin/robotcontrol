@@ -3,6 +3,34 @@
 本文档记录 RobotControl（狼牙视觉）的版本变更。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.2] — 2026-12-03（置信度 >100% 修复 + YOLO 训练框架）
+
+### 修复
+
+- **置信度显示超过 100%**：`detectBase` 用填充比 `area/(rect.length×rect.width)`
+  当作 confidence，而亚像素 refine 会缩小矩形边长、旋转矩形面积只是近似，
+  该比值实测可 >1（如 1.2），HUD 显示 `conf*100` 就成了「120%」。
+  三处兜底：`TargetDetector` 源头 clamp 到 [0,1]；`VisionUdpLink` 发送时 clamp；
+  上位机 HUD 与手机预览读取时再 clamp。置信度语义统一为 0-1 → 百分比。
+
+### 新增 — YOLO 训练框架（双模式，传统检测仍默认）
+
+- 用户决定引入 YOLO 提升检测准确度，确认方案：保留 HSV 传统检测默认，
+  新增 YOLO 双模式可切换；两者共用 `Target` 结构与红框显示。
+- 调研结论：开源 RM YOLO 模型都是「红蓝装甲板」，本项目是「绿色面板高地靶 +
+  红色圆靶基地靶」的狼牙自定规则靶，**无现成模型可用**，必须自己训练。
+- SolidWorks 视频（用户提供的两段 2560×1368 录屏）抽帧入库：
+  高地靶 48 帧 / 基地靶 31 帧 → `training/data/solidworks/`。
+- `training/scripts/auto_label.py`：纯色靶子用 HSV 阈值自动生成 YOLO 标注，
+  177 个框 / 1 张空图；`prepare_dataset.py` 按 8:2 分 train/val。
+- `training/scripts/train.py`：YOLOv8n 训练 + 导出 TFLite（FP16）。
+  支持 `--init` 用阶段1权重微调；本地权重不可用时自动回退 `yolov8n.yaml` 从零训练
+  （本机 GitHub 下载被 SSL 拦截）。
+- `training/README.md`：两阶段策略（SolidWorks 预训练验链路 → 实景图微调上架）
+  与实景采集清单。**诚实说明**：SolidWorks 渲染图域差异大，训出的模型仅验证链路，
+  实景必须重标注 + 微调才能真正提升准确度。
+- 版本 0.9.1 → 0.9.2（versionCode 17），脚本与上位机版本号同步。
+
 ## [0.9.1] — 2026-12-03（YOLO 风格红框标注识别到的靶子）
 
 ### 变更

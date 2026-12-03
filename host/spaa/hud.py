@@ -386,7 +386,8 @@ class SpaaHud:
                 continue
             if w <= 1 or h <= 1:
                 continue
-            conf = _safe_float(t.get("conf", 0))
+            # conf 语义是 0..1，源头偶有 >1（填充比溢出），双端兜底裁剪
+            conf = min(1.0, max(0.0, _safe_float(t.get("conf", 0))))
             kind = "高地靶" if t.get("type") == "highland" else "基地靶"
 
             r = QRectF(cx - w / 2, cy - h / 2, w, h)

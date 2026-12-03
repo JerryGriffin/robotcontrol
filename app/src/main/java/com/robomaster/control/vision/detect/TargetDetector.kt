@@ -176,7 +176,11 @@ object TargetDetector {
         val targets = ArrayList<Target>()
         for (b in blobs) {
             val rect0 = rectOf(b) ?: continue
-            val fill = b.area.toDouble() / (rect0.length * rect0.width)
+            // 填充比 = 像素面积 / 最小外接矩形面积。旋转矩形的 length×width 是
+            // 近似值，亚像素 refine 还会再缩边，因此这个比值可能 >1（实测见过
+            // 1.2），传到 HUD 显示成 conf*100 就出现「置信度 120%」。
+            // 语义上它必须落在 [0,1]，先在这里 clamp，双端再兜底一次。
+            val fill = (b.area.toDouble() / (rect0.length * rect0.width)).coerceIn(0.0, 1.0)
             val aspect = rect0.length / rect0.width
             if (fill > FILL_MIN && abs(aspect - 1.0) < ASPECT_TOL && rect0.length >= 10) {
                 // 亚像素精定位（§10.4）：圆靶两条边都是强梯度，长/宽都可信，取均值降噪

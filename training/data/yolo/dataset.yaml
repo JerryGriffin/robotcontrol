@@ -1,0 +1,7 @@
+path: C:/Users/11603/cvplus/CVplus/langya-vision/training/data/yolo
+train: images/train
+val: images/val
+nc: 2
+names:
+  0: highland
+  1: base
